@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use eframe::egui;
 use emulora_core::params::RuntimeParams;
-use emulora_core::pipeline::Pipeline;
+use emulora_core::pipeline::{ExposureLayer, Pipeline};
 use emulora_core::profile;
 use emulora_gpu::ComputeBackend;
 use emulora_math::colorspace::{RgbColorSpace, XYZ_TO_SRGB_F64, mat3_mul, mat3_product_f64};
@@ -178,6 +178,8 @@ struct App {
     params: RuntimeParams,
     image_path: Option<PathBuf>,
     image: Option<Arc<ImageBuf>>,
+    second_exposure: Option<SecondExposure>,
+    second_exposure_error: Option<String>,
     /// Last rendered output with its encoding, independent of pending edits.
     output_image: Option<(ImageBuf, PhotoColor)>,
     output_tex: Option<egui::TextureHandle>,
@@ -231,6 +233,13 @@ struct App {
 struct RenderJob {
     rx: mpsc::Receiver<Result<RenderResult, String>>,
     handle: Option<JoinHandle<()>>,
+    superseded: bool,
+}
+
+struct SecondExposure {
+    path: PathBuf,
+    image: Arc<ImageBuf>,
+    weight: f32,
 }
 
 struct RenderResult {
@@ -306,6 +315,8 @@ impl App {
             params,
             image_path: None,
             image: None,
+            second_exposure: None,
+            second_exposure_error: None,
             output_image: None,
             output_tex: None,
             pipeline_cache: None,
@@ -353,12 +364,68 @@ impl App {
                 );
                 self.image = Some(Arc::new(img));
                 self.image_path = Some(path.to_path_buf());
+                self.clear_second_exposure();
                 self.dirty = true;
             }
             Err(e) => {
                 self.status = format!("Load error: {e:#}");
             }
         }
+    }
+
+    fn load_second_exposure(&mut self, path: &Path) {
+        let Some(first) = &self.image else { return };
+        let photo = match emulora_photo_input::load_photo(path) {
+            Ok(photo) => photo,
+            Err(err) => {
+                self.second_exposure_error =
+                    Some(format!("Could not load second exposure: {err:#}"));
+                return;
+            }
+        };
+        let image = photo.pixels;
+        if (image.width, image.height) != (first.width, first.height) {
+            self.second_exposure_error = Some(format!(
+                "Second exposure is {} × {}. Match the first image's {} × {} dimensions.",
+                image.width, image.height, first.width, first.height
+            ));
+            return;
+        }
+        let space = photo
+            .primaries
+            .color_space()
+            .unwrap_or(RgbColorSpace::ProPhotoRgb);
+        if space.name() != self.params.io.input_color_space {
+            self.second_exposure_error = Some(format!(
+                "Second exposure is {}. Match the first image's {} color space.",
+                space.name(),
+                self.params.io.input_color_space
+            ));
+            return;
+        }
+        self.second_exposure_error = None;
+        self.second_exposure = Some(SecondExposure {
+            path: path.to_path_buf(),
+            image: Arc::new(image),
+            weight: 0.5,
+        });
+        self.exposure_changed();
+    }
+
+    fn clear_second_exposure(&mut self) {
+        self.second_exposure_error = None;
+        if self.second_exposure.take().is_some() {
+            self.exposure_changed();
+        }
+    }
+
+    fn exposure_changed(&mut self) {
+        // Leave the preview visible while rendering, but keep Save from writing it.
+        self.output_image = None;
+        if let Some(job) = &mut self.render_job {
+            job.superseded = true;
+        }
+        self.dirty = true;
     }
 
     fn preview_pipeline(
@@ -405,6 +472,10 @@ impl App {
         let Some(image) = self.image.as_ref().cloned() else {
             return;
         };
+        let second = self
+            .second_exposure
+            .as_ref()
+            .map(|layer| (Arc::clone(&layer.image), layer.weight));
         let input_clone_ms = t_clone.elapsed().as_secs_f32() * 1000.0;
         let film_name = self.film_name.clone();
         let print_name = self.print_name.clone();
@@ -437,14 +508,35 @@ impl App {
                     let t_scale = Instant::now();
                     let scaled_image =
                         emulora_core::pipeline::resize_working_image(&image, working_factor);
+                    let scaled_second = second.as_ref().and_then(|(image, _)| {
+                        emulora_core::pipeline::resize_working_image(image, working_factor)
+                    });
                     let scale_ms = t_scale.elapsed().as_secs_f32() * 1000.0;
                     let t = Instant::now();
-                    let output = pipeline
-                        .try_process_borrowed(
-                            scaled_image.as_ref().unwrap_or(&image),
-                            backend.as_ref(),
-                        )
-                        .map_err(|e| e.to_string())?;
+                    let primary = scaled_image.as_ref().unwrap_or(&image);
+                    let output = if let Some((image, weight)) = &second {
+                        let layers = [
+                            ExposureLayer {
+                                image: primary,
+                                weight: 1.0 - weight,
+                            },
+                            ExposureLayer {
+                                image: scaled_second.as_ref().unwrap_or(image),
+                                weight: *weight,
+                            },
+                        ];
+                        pipeline
+                            .try_process_multiple_exposures(
+                                &layers,
+                                backend.as_ref(),
+                                Default::default(),
+                            )
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        pipeline
+                            .try_process_borrowed(primary, backend.as_ref())
+                            .map_err(|e| e.to_string())?
+                    };
                     let render_ms = t.elapsed().as_secs_f32() * 1000.0;
                     let t_preview = Instant::now();
                     let color = PhotoColor::output(
@@ -475,6 +567,7 @@ impl App {
         self.render_job = Some(RenderJob {
             rx,
             handle: Some(handle),
+            superseded: false,
         });
     }
 
@@ -578,7 +671,15 @@ impl App {
         if let Some(h) = job.handle.take() {
             let _ = h.join();
         }
+        let superseded = job.superseded;
         self.render_job = None;
+        if self.pending_dirty {
+            self.pending_dirty = false;
+            self.dirty = true;
+        }
+        if superseded {
+            return;
+        }
         match result {
             Ok(r) => {
                 self.last_input_clone_ms = r.input_clone_ms;
@@ -600,10 +701,6 @@ impl App {
                 eprintln!("[emulora] render error: {msg}");
                 self.status = format!("Render error: {msg}");
             }
-        }
-        if self.pending_dirty {
-            self.pending_dirty = false;
-            self.dirty = true;
         }
     }
 
@@ -694,6 +791,10 @@ impl App {
         // the LUT path — matching Python's typical export config.
         let film = self.film_name.clone();
         let paper = self.print_name.clone();
+        let second = self
+            .second_exposure
+            .as_ref()
+            .map(|layer| (layer.path.clone(), layer.weight));
         let mut params = self.params.clone();
         params.settings.use_enlarger_lut = true;
         params.settings.use_scanner_lut = true;
@@ -709,6 +810,9 @@ impl App {
                 let res = run_f64_export(
                     &cli_path,
                     &input_path,
+                    second
+                        .as_ref()
+                        .map(|(path, weight)| (path.as_path(), *weight)),
                     &out_path,
                     &film,
                     &paper,
@@ -841,6 +945,49 @@ impl App {
                 egui::RichText::new(p.file_name().and_then(|s| s.to_str()).unwrap_or("")).small(),
             );
         }
+        egui::CollapsingHeader::new("Double Exposure").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let has_primary = self.image.is_some();
+                if ui
+                    .add_enabled(has_primary, egui::Button::new("Open second…"))
+                    .on_disabled_hover_text("Open the first image first")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Images", emulora_photo_input::RASTER_EXTENSIONS)
+                        .add_filter("Camera RAW", emulora_photo_input::RAW_EXTENSIONS)
+                        .pick_file()
+                {
+                    self.load_second_exposure(&path);
+                }
+                if self.second_exposure.is_some() && ui.button("Clear").clicked() {
+                    self.clear_second_exposure();
+                }
+            });
+            if let Some(layer) = &mut self.second_exposure {
+                ui.label(
+                    layer
+                        .path
+                        .file_name()
+                        .unwrap_or(layer.path.as_os_str())
+                        .to_string_lossy(),
+                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut layer.weight, 0.0..=1.0)
+                            .text("Second exposure weight"),
+                    )
+                    .on_hover_text(
+                        "The first exposure uses the remaining weight. At 0.5 the two are equal.",
+                    )
+                    .changed()
+                {
+                    self.exposure_changed();
+                }
+            }
+            if let Some(error) = &self.second_exposure_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
         ui.add_space(4.0);
 
         // ── Profiles ────────────────────────────────────────────────────
@@ -2105,6 +2252,7 @@ impl Drop for TempPath {
 fn run_f64_export(
     cli_path: &Path,
     input: &Path,
+    second: Option<(&Path, f32)>,
     output: &Path,
     film: &str,
     paper: &str,
@@ -2148,6 +2296,14 @@ fn run_f64_export(
         .stderr(std::process::Stdio::piped());
     if params.io.scan_film {
         cmd.arg("--scan-film");
+    }
+    if let Some((path, weight)) = second {
+        cmd.arg("--exposure-layer")
+            .arg(path)
+            .arg("--exposure-weight")
+            .arg((1.0 - weight).to_string())
+            .arg("--exposure-weight")
+            .arg(weight.to_string());
     }
 
     let mut child = cmd
@@ -2336,6 +2492,82 @@ mod tests {
             assert!(!app.params.io.input_cctf_decoding);
             assert!((app.image.as_ref().unwrap().data[0] - expected).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn double_exposure_updates_the_save_buffer_and_keeps_valid_inputs_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("第一张 底片.png");
+        let second = dir.path().join("第二张 底片.png");
+        let wrong_size = dir.path().join("wrong size.png");
+        let wrong_space = dir.path().join("wrong space.tiff");
+        for (path, width, rgb) in [
+            (&first, 16, [51, 84, 117]),
+            (&second, 16, [189, 167, 155]),
+            (&wrong_size, 8, [128; 3]),
+            (&wrong_space, 16, [128; 3]),
+        ] {
+            image::RgbImage::from_pixel(width, 16, image::Rgb(rgb))
+                .save(path)
+                .unwrap();
+        }
+
+        let mut app = App::new(Arc::new(emulora_gpu::cpu_backend::CpuBackend), None);
+        let ctx = egui::Context::default();
+        let finish_render = |app: &mut App| {
+            app.render_job
+                .as_mut()
+                .unwrap()
+                .handle
+                .take()
+                .unwrap()
+                .join()
+                .unwrap();
+            app.poll_render_job(&ctx);
+        };
+        app.params.camera.auto_exposure = false;
+        app.params.film_render.grain.active = false;
+        app.params.io.upscale_factor = 0.5;
+        app.load_image_from_path(&first);
+        app.dispatch_render(&ctx);
+        finish_render(&mut app);
+        let first_pixel = app.output_image.as_ref().unwrap().0.data[0];
+
+        app.dispatch_render(&ctx);
+        app.load_second_exposure(&second);
+        assert_eq!(app.second_exposure.as_ref().unwrap().weight, 0.5);
+        finish_render(&mut app);
+        assert!(
+            app.output_image.is_none(),
+            "pending single render was obsolete"
+        );
+        app.dispatch_render(&ctx);
+        finish_render(&mut app);
+        let (combined, _) = app.output_image.as_ref().unwrap();
+        assert_eq!((combined.width, combined.height), (8, 8));
+        let half_pixel = combined.data[0];
+        assert!((half_pixel - first_pixel).abs() > 0.05);
+
+        for (path, error) in [(&wrong_size, "8 × 16"), (&wrong_space, "ProPhoto RGB")] {
+            app.load_second_exposure(path);
+            assert!(app.second_exposure_error.as_ref().unwrap().contains(error));
+            assert_eq!(app.second_exposure.as_ref().unwrap().path, second);
+            assert_eq!(app.output_image.as_ref().unwrap().0.data[0], half_pixel);
+        }
+
+        app.second_exposure.as_mut().unwrap().weight = 1.0;
+        app.exposure_changed();
+        assert!(app.output_image.is_none());
+        app.dispatch_render(&ctx);
+        finish_render(&mut app);
+        assert!((app.output_image.as_ref().unwrap().0.data[0] - half_pixel).abs() > 0.01);
+
+        app.clear_second_exposure();
+        assert!(app.second_exposure_error.is_none());
+        assert!(app.output_image.is_none());
+        app.dispatch_render(&ctx);
+        finish_render(&mut app);
+        assert_eq!(app.output_image.as_ref().unwrap().0.data[0], first_pixel);
     }
 
     #[test]

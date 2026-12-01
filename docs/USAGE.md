@@ -59,6 +59,35 @@ its screen preview to sRGB and keeps the selected primaries in the saved file.
 For CLI ACES2065-1 output, set encoding to `false` and use `off` for perceptual
 gamut compression. Attempts to encode ACES2065-1 return an error.
 
+### Multiple exposure
+
+Pass the first image as `INPUT` and add each subsequent image with
+`--exposure-layer`. Two images default to 0.5 each. With more images the
+default splits the exposure equally across all layers.
+
+```sh
+emulora process "first frame.png" --exposure-layer "second frame.png" \
+    --film kodak_portra_400 -o double.png
+```
+
+For custom weights, pass one `--exposure-weight` for each image in layer order,
+starting with `INPUT`. Each weight must be finite and nonnegative. The engine
+adds the weighted linear exposures before developing the frame once. Custom
+weights are used as given, so `1 / 1` gives both images their full exposure.
+Auto exposure, when enabled, meters each image separately.
+
+```sh
+emulora process first.png --exposure-layer second.png --exposure-layer third.png \
+    --exposure-weight 0.5 --exposure-weight 0.3 --exposure-weight 0.2 \
+    --film kodak_portra_400 -o combined.tiff
+```
+
+All inputs must have the same pixel dimensions and decoded RGB primaries.
+For an untagged TIFF, the CLI uses the input color space from the recipe
+(ProPhoto RGB by default). PNG, JPEG and RGB16 TIFF exports use the same ICC
+settings as a single exposure. With `--latitude`, the scene statistics describe
+`INPUT` and the output statistics describe the combined image.
+
 ### Black-and-white camera filters
 
 In the GUI, select a monochrome film and open **Exposure → Camera filter**. For a print, Double-X (`kodak_doublex`) and Kodak 2302 make a supported pair. The CLI accepts the same settings through `--params` for both `process` and `export-lut`. For example:
@@ -111,6 +140,27 @@ The same recipe works with `export-lut`. Grade IDs are strings so 00 and 0 stay 
 
 See the [silver profile provenance and calibration](../data/SPEKTRALAB_BW_NOTICE.md) for the film processes, fit method and regeneration commands. Grades 4 and 5 give modestly different hard prints. A midgray-matched trial between them was too close to both to qualify as a separate 4½ setting. [Gray ramp and photographic comparison](ENGINE_STUDIES.md#multigrade-iv-rc-at-the-hard-end)
 
+### Optional R1 silver-grain calibration
+
+Pair each recipe with its matching film using `process --params`. Each JSON
+overrides `film_render.grain.agx_particle_area_um2` on demand.
+
+| Film (`--film`) | Particle area (µm²) | Recipe |
+| --- | ---: | --- |
+| Kodak Tri-X 400 (`kodak_tri_x_400`) | 0.244 | [trix400-grain-r1.json](../recipes/spektralab/trix400-grain-r1.json) |
+| Kodak T-Max 100 (`kodak_tmax_100`) | 0.045 | [tmax100-grain-r1.json](../recipes/spektralab/tmax100-grain-r1.json) |
+| Fujifilm Neopan Acros 100 II (`fujifilm_neopan_acros_100_ii`) | 0.034 | [acros100ii-grain-r1.json](../recipes/spektralab/acros100ii-grain-r1.json) |
+
+```sh
+emulora process photo.png --film kodak_tri_x_400 \
+    --params recipes/spektralab/trix400-grain-r1.json -o trix-print.png
+```
+
+R1 fitted these areas to published granularity values measured with a 48 µm
+aperture. HP5 Plus uses the default `0.200` µm² pending physical readings.
+The [R1 report](research/PAPER_CHEM_AND_BW_GRAIN_SPIKE.md) records the
+development processes and what the measurements cover.
+
 ### Hue from negative
 
 For a colour negative on colour paper, enable **Profiles → Hue from negative** or add `"negative_hue": true` inside the recipe's `print_render` object. Existing recipes use the optical print. Try it on blue and violet clothing or strongly coloured fabrics. On grainy portraits compare the cheeks at both working size and delivery size.
@@ -162,6 +212,15 @@ the f64 CPU helper. Build the f64 binary above and point `EMULORA_F64_CLI` to
 its path before launching the GUI. The helper can also be found next to the GUI
 or on `PATH`.
 
+To make a double exposure, open the first image, expand **Double Exposure**,
+and choose **Open second…**. The balance starts at 0.5. Moving it toward 1
+increases the second exposure and decreases the first by the same amount.
+**Clear** or opening a new first image returns to a single exposure. A second
+image with mismatched dimensions or primaries is rejected in the panel. An
+untagged TIFF uses ProPhoto RGB in the GUI. **Save** writes the rendered
+preview after the updated blend is ready. **Export** reruns both inputs and
+their selected weights using the f64 helper built from the same revision.
+
 For a portable package, see [the Windows script](../scripts/package_windows_app.ps1)
 and [the macOS script](../scripts/package_macos_app.sh). Platform packaging is
 separate from numerical and interactive-GUI qualification.
@@ -185,6 +244,15 @@ cargo run --locked -p emulora-core --example host_gpu_contract
 Keep the engine revision, resource identity and output route together when
 integrating it into an application. See [validation](maintenance/VALIDATION.md)
 for what has been tested and what requires application-specific acceptance.
+
+## Archived research
+
+- [R1 — print chemistry and silver-grain calibration](research/PAPER_CHEM_AND_BW_GRAIN_SPIKE.md)
+- [R2 — tiled GPU rendering RFC](research/TILED_GPU_RFC.md)
+- [R3 — Metal grain IIR study](research/METAL_GRAIN_IIR_SPIKE.md)
+
+The reports retain their original references to the FPW source tree and the
+local study files used during the experiments.
 
 ## Arctic beta04
 

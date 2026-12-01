@@ -34,7 +34,12 @@ fn assert_embedded_profile(path: &Path, expected: &[u8]) {
 }
 
 fn render(input: &Path, output: &Path, recipe: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_emulora"))
+    render_command(input, output, recipe).output().unwrap()
+}
+
+fn render_command(input: &Path, output: &Path, recipe: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_emulora"));
+    command
         .env("EMULORA_BACKEND", "cpu")
         .arg("process")
         .arg(input)
@@ -47,9 +52,8 @@ fn render(input: &Path, output: &Path, recipe: &Path) -> std::process::Output {
         .arg("--params")
         .arg(recipe)
         .arg("-o")
-        .arg(output)
-        .output()
-        .unwrap()
+        .arg(output);
+    command
 }
 
 #[test]
@@ -134,4 +138,143 @@ fn linear_wide_export_keeps_linear_icc_and_aces_refuses_encoding() {
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("ACES2065-1 output is linear"));
     assert_eq!(std::fs::read(&output).unwrap(), saved);
+}
+
+#[test]
+fn multiple_exposure_combines_layers_and_embeds_the_selected_icc() {
+    let scratch = tempfile::tempdir().unwrap();
+    let first = scratch.path().join("第一张 底片.png");
+    let second = scratch.path().join("第二张 底片.png");
+    let recipe = scratch.path().join("settings.json");
+    let profiles = PhotoColor::output("Display P3", true).unwrap();
+    for (path, rgb) in [(&first, [45, 56, 85]), (&second, [186, 173, 155])] {
+        PhotoFormat::Png
+            .write(path, profiles, 16, 16, PhotoPixels::Rgb8(&rgb.repeat(256)))
+            .unwrap();
+    }
+    std::fs::write(
+        &recipe,
+        r#"{"camera":{"auto_exposure":false},"film_render":{"grain":{"active":false}},"io":{"output_color_space":"Display P3"}}"#,
+    )
+    .unwrap();
+    let single = scratch.path().join("single.png");
+    let run = render(&first, &single, &recipe);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let single = load_photo(&single).unwrap().pixels;
+    let expected_icc = profiles.icc_profile().unwrap();
+
+    for extension in ["png", "jpg", "tiff"] {
+        let output = scratch.path().join(format!("combined.{extension}"));
+        let mut command = render_command(&first, &output, &recipe);
+        command.arg("--exposure-layer").arg(&second);
+        if extension == "tiff" {
+            command.args([
+                "--exposure-weight",
+                "0.25",
+                "--exposure-weight",
+                "0.75",
+                "--iters",
+                "2",
+            ]);
+        }
+        let run = command.output().unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_embedded_profile(&output, &expected_icc);
+        let combined = load_photo(&output).unwrap().pixels;
+        assert_eq!((combined.width, combined.height), (16, 16));
+        assert!((combined.data[0] - single.data[0]).abs() > 0.05);
+    }
+
+    let repeated = scratch.path().join("three.png");
+    let run = render_command(&first, &repeated, &recipe)
+        .arg("--exposure-layer")
+        .arg(&second)
+        .arg("--exposure-layer")
+        .arg(&second)
+        .args([
+            "--exposure-weight",
+            "1",
+            "--exposure-weight",
+            "0",
+            "--exposure-weight",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(load_photo(&repeated).unwrap().pixels.data, single.data);
+}
+
+#[test]
+fn multiple_exposure_rejects_incompatible_inputs_and_incomplete_weights() {
+    let scratch = tempfile::tempdir().unwrap();
+    let first = scratch.path().join("first.png");
+    let wrong_size = scratch.path().join("wrong-size.png");
+    let wrong_space = scratch.path().join("wrong-space.png");
+    let output = scratch.path().join("output.png");
+    let recipe = scratch.path().join("settings.json");
+    let srgb = PhotoColor::output("sRGB", true).unwrap();
+    let p3 = PhotoColor::output("Display P3", true).unwrap();
+    for (path, color, width) in [
+        (&first, srgb, 2),
+        (&wrong_size, srgb, 1),
+        (&wrong_space, p3, 2),
+    ] {
+        PhotoFormat::Png
+            .write(
+                path,
+                color,
+                width,
+                2,
+                PhotoPixels::Rgb8(&[120; 12][..width as usize * 6]),
+            )
+            .unwrap();
+    }
+    std::fs::write(&recipe, "{}").unwrap();
+
+    for (path, args, expected) in [
+        (
+            &wrong_size,
+            &[][..],
+            "has dimensions [1, 2], expected [2, 2]",
+        ),
+        (
+            &wrong_space,
+            &[][..],
+            "has color space Display P3, expected sRGB",
+        ),
+        (
+            &first,
+            &["--exposure-weight", "1"][..],
+            "supply 2 --exposure-weight values",
+        ),
+        (
+            &first,
+            &["--exposure-weight", "NaN", "--exposure-weight", "1"][..],
+            "weight must be finite and nonnegative",
+        ),
+    ] {
+        let run = render_command(&first, &output, &recipe)
+            .arg("--exposure-layer")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!run.status.success());
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!output.exists());
+    }
 }

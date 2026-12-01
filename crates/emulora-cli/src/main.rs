@@ -3,13 +3,15 @@ use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use emulora_core::params::RuntimeParams;
-use emulora_core::pipeline::Pipeline;
+use emulora_core::pipeline::{ExposureLayer, Pipeline};
 use emulora_core::profile;
+use emulora_gpu::validate_exposure_layers;
+use emulora_math::colorspace::RgbColorSpace;
 use emulora_math::image::ImageBuf;
-use emulora_photo_input::{PhotoColor, PhotoFormat, PhotoPixels};
+use emulora_photo_input::{PhotoColor, PhotoFormat, PhotoInput, PhotoPixels};
 
 #[derive(Parser)]
 #[command(
@@ -28,6 +30,17 @@ enum Commands {
     Process {
         /// Input image (linear TIFF, sRGB PNG/JPEG, or a supported camera RAW file).
         input: PathBuf,
+        /// Additional exposure image. Repeat to add more layers.
+        #[arg(long = "exposure-layer", value_name = "PATH")]
+        exposure_layers: Vec<PathBuf>,
+        /// Linear exposure multiplier. Repeat once per image, starting with INPUT.
+        /// Omit all weights to share exposure equally.
+        #[arg(
+            long = "exposure-weight",
+            value_name = "WEIGHT",
+            requires = "exposure_layers"
+        )]
+        exposure_weights: Vec<f32>,
         /// Output image path.
         #[arg(short, long)]
         output: PathBuf,
@@ -108,6 +121,8 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Process {
             input,
+            exposure_layers,
+            exposure_weights,
             output,
             film,
             paper,
@@ -121,6 +136,8 @@ fn main() -> Result<()> {
         } => {
             cmd_process(
                 &input,
+                &exposure_layers,
+                &exposure_weights,
                 &output,
                 &film,
                 paper.as_deref(),
@@ -163,6 +180,8 @@ fn main() -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn cmd_process(
     input: &Path,
+    exposure_paths: &[PathBuf],
+    exposure_weights: &[f32],
     output: &Path,
     film_name: &str,
     paper_name: Option<&str>,
@@ -175,17 +194,38 @@ fn cmd_process(
     data_dir: &Path,
 ) -> Result<()> {
     let total_start = Instant::now();
+    let exposure_count = 1 + exposure_paths.len();
+    ensure!(
+        exposure_weights.is_empty() || exposure_weights.len() == exposure_count,
+        "supply {exposure_count} --exposure-weight values (one per image, starting with INPUT), or omit them all"
+    );
 
     let (film, print, mut params) =
         load_recipe(data_dir, film_name, paper_name, scan_film, params_file)?;
 
     let t = Instant::now();
     let photo = emulora_photo_input::load_photo(input)?;
+    let extra_photos = load_extra_exposures(exposure_paths, &photo, &params.io.input_color_space)?;
     if let Some(space) = photo.primaries.color_space() {
         params.io.input_color_space = space.name().into();
         params.io.input_cctf_decoding = false;
     }
     let image = photo.pixels;
+    let layers = if extra_photos.is_empty() {
+        None
+    } else {
+        let equal_weight = 1.0 / exposure_count as f32;
+        let layers: Vec<_> = std::iter::once(&image)
+            .chain(extra_photos.iter().map(|photo| &photo.pixels))
+            .enumerate()
+            .map(|(i, image)| ExposureLayer {
+                image,
+                weight: exposure_weights.get(i).copied().unwrap_or(equal_weight),
+            })
+            .collect();
+        validate_exposure_layers(layers.iter().copied())?;
+        Some(layers)
+    };
     eprintln!(
         "Image loaded: {}x{} ({} MP), {} ms",
         image.width,
@@ -203,7 +243,22 @@ fn cmd_process(
     let pipeline = Pipeline::new_with_spectral(film, print, params, data_dir)
         .map_err(anyhow::Error::msg)
         .context("initializing spectral photo pipeline")?;
+    let process_borrowed = || -> Result<ImageBuf> {
+        Ok(match &layers {
+            Some(layers) => pipeline.try_process_multiple_exposures(
+                layers,
+                backend.as_ref(),
+                Default::default(),
+            )?,
+            None => pipeline.try_process_borrowed(&image, backend.as_ref())?,
+        })
+    };
     let diagnostic = if latitude {
+        if layers.is_some() {
+            eprintln!(
+                "With multiple exposure, latitude scene data describes INPUT and output data describes the combined image."
+            );
+        }
         let medium = pipeline
             .measure_latitude(backend.as_ref())
             .map_err(anyhow::Error::msg)?;
@@ -218,12 +273,12 @@ fn cmd_process(
         // Warm-cache bench: process the image `iters` times in the same backend
         // instance. The first iteration pays shader-compile cost; subsequent ones
         // hit the cache and reflect "GUI live preview" performance.
-        let mut last = pipeline.try_process_borrowed(&image, backend.as_ref())?;
+        let mut last = process_borrowed()?;
         let iter1_ms = t.elapsed().as_millis();
         eprintln!("Pipeline (iter 1): {} ms (cold)", iter1_ms);
         for i in 2..=iters {
             let ti = Instant::now();
-            last = pipeline.try_process_borrowed(&image, backend.as_ref())?;
+            last = process_borrowed()?;
             eprintln!(
                 "Pipeline (iter {}): {} ms (warm)",
                 i,
@@ -232,7 +287,11 @@ fn cmd_process(
         }
         last
     } else {
-        let r = pipeline.try_process(image, backend.as_ref())?;
+        let r = if layers.is_some() {
+            process_borrowed()?
+        } else {
+            pipeline.try_process(image, backend.as_ref())?
+        };
         eprintln!("Pipeline: {} ms", t.elapsed().as_millis());
         r
     };
@@ -290,6 +349,39 @@ fn cmd_process(
     }
 
     Ok(())
+}
+
+fn load_extra_exposures(
+    paths: &[PathBuf],
+    first: &PhotoInput,
+    recipe_space: &str,
+) -> Result<Vec<PhotoInput>> {
+    let recipe_space = RgbColorSpace::from_name(recipe_space);
+    let first_space = first.primaries.color_space().or(recipe_space);
+    paths
+        .iter()
+        .map(|path| {
+            let photo = emulora_photo_input::load_photo(path)
+                .with_context(|| format!("loading exposure layer {}", path.display()))?;
+            let space = photo.primaries.color_space().or(recipe_space);
+            let expected =
+                first_space.context("INPUT needs a supported recipe input color space")?;
+            let actual = space.with_context(|| {
+                format!(
+                    "exposure layer {} needs a supported recipe input color space",
+                    path.display()
+                )
+            })?;
+            ensure!(
+                actual == expected,
+                "exposure layer {} has color space {}, expected {} to match INPUT",
+                path.display(),
+                actual.name(),
+                expected.name()
+            );
+            Ok(photo)
+        })
+        .collect()
 }
 
 fn bytemuck_cast_f64_to_bytes(v: &[f64]) -> &[u8] {
