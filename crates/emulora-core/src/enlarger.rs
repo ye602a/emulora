@@ -437,7 +437,7 @@ pub fn midgray_density_spectral_from_raw(
     // Python: compute_density_spectral — einsum + base_density. NaN propagates per wavelength.
     let n_wl = film.data.channel_density.len();
     let mut spectral = vec![0.0f64; n_wl];
-    for wl in 0..n_wl {
+    for (wl, wavelength_density) in spectral.iter_mut().enumerate() {
         let cd = &film.data.channel_density[wl];
         let s = density_cmy[0] * cd[0] + density_cmy[1] * cd[1] + density_cmy[2] * cd[2];
         let bd = if wl < film.data.base_density.len() {
@@ -445,7 +445,7 @@ pub fn midgray_density_spectral_from_raw(
         } else {
             0.0
         };
-        spectral[wl] = s + bd + silver;
+        *wavelength_density = s + bd + silver;
     }
     spectral
 }

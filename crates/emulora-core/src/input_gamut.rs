@@ -234,12 +234,12 @@ mod tests {
         ];
         for (i, j, expected) in cells {
             let base = (i * 64 + j) * 3;
-            for c in 0..3 {
+            for (c, &expected) in expected.iter().enumerate() {
                 assert!(
-                    (out.data[base + c] - expected[c]).abs() < 1e-7,
+                    (out.data[base + c] - expected).abs() < 1e-7,
                     "cell ({i},{j}) ch {c}: got {}, expected {}",
                     out.data[base + c],
-                    expected[c],
+                    expected,
                 );
             }
         }

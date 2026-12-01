@@ -1675,9 +1675,9 @@ impl Pipeline {
             let n_sub = g.n_sub_layers.max(1);
             // GPU shaders are f32 — narrow the f64 grain params at the boundary.
             let mut npp = [0.0f32; 3];
-            for c in 0..3 {
-                let particle_area = g.agx_particle_area_um2 * g.agx_particle_scale[c];
-                npp[c] = ((pixel_area as f64 / particle_area) / n_sub as f64) as f32;
+            for (particles, &scale) in npp.iter_mut().zip(&g.agx_particle_scale) {
+                let particle_area = g.agx_particle_area_um2 * scale;
+                *particles = ((pixel_area as f64 / particle_area) / n_sub as f64) as f32;
             }
             let film_curves_f32 = self.film.density_curves_f32();
             let norm_curves_f32 =

@@ -513,13 +513,13 @@ mod parity_tests {
 
         // Direct evaluation of the unmorphed model.
         for (i, &x) in log_exposure.iter().enumerate() {
-            for c in 0..3 {
+            for (c, &actual) in morphed[i].iter().enumerate() {
                 let mut d = 0.0;
                 for l in 0..model.n_layers() {
                     let z = (x - model.centers[c][l]) / model.sigmas[c][l];
                     d += model.amplitudes[c][l] * norm_cdf(signed_z(z, positive));
                 }
-                assert!((morphed[i][c] - d).abs() < 1e-15, "row {i} ch {c}");
+                assert!((actual - d).abs() < 1e-15, "row {i} ch {c}");
             }
         }
     }
