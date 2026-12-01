@@ -85,7 +85,6 @@ pub(crate) fn pointwise_params(params: &mut RuntimeParams) {
     params.scanner.lens_blur = 0.0;
     params.scanner.unsharp_mask = [0.0; 2];
     params.border_135 = None;
-    params.io.crop = false;
     params.io.upscale_factor = 1.0;
     // Sample the spectral integrations themselves, avoiding a second layer of
     // interpolation when the caller uses the optional CPU acceleration LUTs.

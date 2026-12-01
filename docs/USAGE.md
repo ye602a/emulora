@@ -33,9 +33,31 @@ selects direct film scanning instead of printing; use it only with the intended
 profile and output contract. The generic CLI does not automatically select the
 versioned host stock/calibrated-output setup.
 
-The CLI and GUI share the standalone photo decoder. Use sRGB JPEG or PNG for display-referred photos. Both are decoded to linear sRGB before exposure. Embedded ICC conversion is outside this loader; convert other display profiles to sRGB first. Supported camera RAWs use rawler's linear sRGB development. FPW owns its separate RAW preparation.
+### Input and output color
 
-Supply linear samples in TIFF. The GUI assumes linear ProPhoto RGB on every TIFF open. The CLI uses the recipe's `io.input_color_space` for TIFF (default ProPhoto RGB). A TIFF tagged with another transfer function needs conversion before rendering. The spectral constructor and recipe refresh accept sRGB, ProPhoto RGB, Rec. 2020 and ACES2065-1 primaries. Encoded output uses sRGB. For linear output in other primaries, turn off encoding and select a supported gamut policy, e.g. `off`. Unsupported primaries and active unsupported gamut algorithms now fail preparation. Existing FPW linear AP0 negative-scan and encoded sRGB routes keep their settings.
+The standalone decoder linearizes supported RGB matrix ICC profiles on JPEG,
+PNG and TIFF input and passes their native primaries to the engine. PNG also
+accepts supported full-range RGB cICP tags when no ICC profile is present.
+Unsupported embedded profiles, including complex LUT profiles, return an error
+that names the input file. JPEG and PNG without color metadata use sRGB.
+TIFF without a profile keeps the existing linear-input convention. The CLI
+uses the recipe's `io.input_color_space` and the GUI assumes ProPhoto RGB.
+Supported RAW files use rawler's linear sRGB development.
+
+In the GUI, choose **Output → Color space** and **Encode output transfer**.
+For CLI output, set both fields in a recipe. For example:
+
+```json
+{"io":{"output_color_space":"Display P3","output_cctf_encoding":true}}
+```
+
+sRGB and Display P3 use the sRGB curve. Adobe RGB uses the Adobe RGB (1998)
+power curve, ProPhoto RGB uses ROMM RGB, and Rec. 2020 uses the BT.2020
+transfer. PNG, JPEG and RGB16 TIFF carry a matching matrix ICC profile,
+including a linear tone curve when encoding is disabled. The GUI converts
+its screen preview to sRGB and keeps the selected primaries in the saved file.
+For CLI ACES2065-1 output, set encoding to `false` and use `off` for perceptual
+gamut compression. Attempts to encode ACES2065-1 return an error.
 
 ### Black-and-white camera filters
 
@@ -106,7 +128,7 @@ Hosts with an exclusively owned pipeline can switch the recipe using `Pipeline::
     --paper kodak_portra_endura --params look.json --size 65 -o portra.cube
 ```
 
-For a JPEG/PNG/RAW comparison, set `look.json` to `{"io":{"input_color_space":"sRGB"}}` plus any desired look settings. Feed **decoded, linear** RGB to the LUT. Without overrides, the cube input uses the standalone TIFF convention of linear ProPhoto RGB. The grid supports the engine's named sRGB, ProPhoto RGB, Rec. 2020 and ACES2065-1 input primaries. Its input domain is [0,1], with 2–65 points per axis, red varying fastest. Output uses sRGB primaries, clipped to [0,1], with sRGB encoding by default or linear output when `io.output_cctf_encoding=false`. The header identifies the route, input, output, spectral method, actual backend and source profile credits.
+For an sRGB JPEG/PNG or RAW comparison, set `look.json` to `{"io":{"input_color_space":"sRGB"}}` plus any desired look settings. Feed **decoded, linear** RGB to the LUT. Without overrides, the cube input uses the standalone TIFF convention of linear ProPhoto RGB. The grid also accepts Display P3, Adobe RGB, Rec. 2020 and ACES2065-1 input primaries. Its input domain is [0,1], with 2–65 points per axis, red varying fastest. Output uses sRGB primaries, clipped to [0,1], with sRGB encoding by default or linear output when `io.output_cctf_encoding=false`. The header identifies the route, input, output, spectral method, actual backend and source profile credits.
 
 The bake keeps fixed exposure, local DIR, calibrated print filters, preflash, fitted print chemistry, scanner correction and supported output gamut compression. It omits metering, frame-normalized highlight boost, grain, glare, spatial DIR, optical diffusion and sharpening, borders and resampling. It evaluates the spectral integrations directly. Compare it with a photo rendered with those same pointwise settings on the same backend. A LUT interpolates between samples. Scene values above 1 lie outside its sampled domain. See the [measured interpolation errors](ENGINE_STUDIES.md#spectral-cube-export).
 

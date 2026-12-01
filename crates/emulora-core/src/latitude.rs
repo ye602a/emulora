@@ -127,16 +127,15 @@ impl MediumLatitude {
     ) -> Result<LatitudeCounts, String> {
         emulora_gpu::output::validate_rgb_image(image).map_err(|e| e.to_string())?;
         let y = input_colorspace_to_xyz(&params.io.output_color_space)[1];
+        let space = crate::stages::scanning::output_space(&params.io.output_color_space);
+        let transfer =
+            crate::stages::scanning::output_transfer(space, params.io.output_cctf_encoding);
         Ok(count_samples(
             image,
             self.black_y * 10.0_f64.powf(0.04),
             self.black_y + 0.9 * (self.white_y - self.black_y),
             |rgb| {
-                let linear = if params.io.output_cctf_encoding {
-                    rgb.map(emulora_math::precision::srgb_decode)
-                } else {
-                    rgb
-                };
+                let linear = rgb.map(|channel| transfer.decode(channel));
                 (0..3).map(|c| y[c] as f64 * linear[c] as f64).sum()
             },
         ))

@@ -14,6 +14,10 @@ use emulora_math::spectral::TcLut;
 
 #[path = "grain_layers.rs"]
 mod grain_layers;
+#[path = "multiple_exposure.rs"]
+mod multiple_exposure;
+
+pub use emulora_gpu::ExposureLayer;
 
 /// Diagnostic helper: when env var `$var` is set, dump the image's f64
 /// pixel data to that path as a raw little-endian f64 blob. Used to
@@ -72,17 +76,14 @@ fn validate_spectral_recipe(params: &RuntimeParams) -> Result<(), String> {
         ("input", params.io.input_color_space.as_str()),
         ("output", params.io.output_color_space.as_str()),
     ] {
-        if !matches!(
-            space,
-            "sRGB" | "ProPhoto RGB" | "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" | "ACES2065-1"
-        ) {
+        if emulora_math::colorspace::RgbColorSpace::from_name(space).is_none() {
             return Err(format!(
                 "unsupported spectral {direction} primaries: {space}"
             ));
         }
     }
-    if params.io.output_cctf_encoding && params.io.output_color_space != "sRGB" {
-        return Err("encoded spectral output requires sRGB primaries; select linear output for other primaries".into());
+    if params.io.output_cctf_encoding && params.io.output_color_space == "ACES2065-1" {
+        return Err(emulora_gpu::OutputRequestError::LinearOnlyOutput.to_string());
     }
     if params.io.input_cctf_decoding {
         return Err(
@@ -107,6 +108,7 @@ fn validate_spectral_recipe(params: &RuntimeParams) -> Result<(), String> {
     {
         return Err("Hanatos adaptation surface requires hanatos2025".into());
     }
+    // Preserve the unsupported-setting error for existing recipe callers.
     if params.settings.spectral_gaussian_blur != 0.0 {
         return Err("spectral_gaussian_blur is not implemented".into());
     }
@@ -991,6 +993,23 @@ impl Pipeline {
         image: ImageBuf,
         backend: &dyn ComputeBackend,
     ) -> Result<ImageBuf, emulora_gpu::OutputError> {
+        self.try_process_input(std::borrow::Cow::Owned(image), backend)
+    }
+
+    /// Render from a borrowed image at the recipe's working scale.
+    pub fn try_process_borrowed(
+        &self,
+        image: &ImageBuf,
+        backend: &dyn ComputeBackend,
+    ) -> Result<ImageBuf, emulora_gpu::OutputError> {
+        self.try_process_input(std::borrow::Cow::Borrowed(image), backend)
+    }
+
+    fn try_process_input(
+        &self,
+        image: std::borrow::Cow<'_, ImageBuf>,
+        backend: &dyn ComputeBackend,
+    ) -> Result<ImageBuf, emulora_gpu::OutputError> {
         emulora_gpu::output::validate_rgb_image(&image)?;
         let stage_timings = stage_timings_enabled();
         // Working-resolution rescale (io.upscale_factor) — mirrors Python's
@@ -999,7 +1018,9 @@ impl Pipeline {
         // runs at the chosen resolution. pixel_size_um is derived per-stage
         // from the image dims, so it follows automatically.
         let t = Instant::now();
-        let image = self.rescale_working(image);
+        let image = self
+            .resized_working(&image)
+            .map_or(image, std::borrow::Cow::Owned);
         print_stage_timing(stage_timings, "rescale", t);
         tracing::info!(backend = backend.name(), "pipeline: start");
 
@@ -1039,9 +1060,19 @@ impl Pipeline {
             color_ref.filming_exposure_correction,
         );
         print_stage_timing(stage_timings, "filming_expose", t);
-        dump_if_env("EMULORA_DUMP_FILM_LOG_RAW", &log_raw);
+        Ok(self.finish_log_exposure(&log_raw, backend, &color_ref, stage_timings))
+    }
+
+    fn finish_log_exposure(
+        &self,
+        log_raw: &ImageBuf,
+        backend: &dyn ComputeBackend,
+        color_ref: &crate::color_reference::ColorReference,
+        stage_timings: bool,
+    ) -> ImageBuf {
+        dump_if_env("EMULORA_DUMP_FILM_LOG_RAW", log_raw);
         let t = Instant::now();
-        let filmed = stages::filming::develop(&log_raw, &self.film, &self.params, backend);
+        let filmed = stages::filming::develop(log_raw, &self.film, &self.params, backend);
         print_stage_timing(stage_timings, "filming_develop", t);
         tracing::info!("pipeline: filming complete");
         dump_if_env("EMULORA_DUMP_FILM_DENSITY", &filmed);
@@ -1053,12 +1084,12 @@ impl Pipeline {
                 &self.film,
                 &self.params,
                 backend,
-                &color_ref,
+                color_ref,
                 &self.output_gamut,
             );
             print_stage_timing(stage_timings, "scanning", t);
             tracing::info!("pipeline: scanning complete (film scan)");
-            Ok(result)
+            result
         } else {
             let t = Instant::now();
             let printed = stages::printing::process_with_calibration(
@@ -1082,12 +1113,12 @@ impl Pipeline {
                 &self.print,
                 &self.params,
                 backend,
-                &color_ref,
+                color_ref,
                 &self.output_gamut,
             );
             print_stage_timing(stage_timings, "scanning", t);
             tracing::info!("pipeline: scanning complete");
-            Ok(result)
+            result
         }
     }
 
@@ -1144,14 +1175,45 @@ impl Pipeline {
     /// Checked parameter preparation for scoped output consumers. Rejects empty,
     /// overflowing or malformed RGB input before auto-exposure can index it and
     /// before the consumer can encode or publish any work. A valid input still
-    /// returns `Ok(None)` when this pipeline has no resident spectral route.
+    /// returns `Ok(None)` when there is no legacy resident route. Use
+    /// `try_with_resident_color_params` for non-sRGB encoding or gamut mapping.
     pub fn try_with_resident_params<R>(
         &self,
         image: &ImageBuf,
         consume: impl FnOnce(&emulora_gpu::FilmChainParams<'_>) -> R,
     ) -> Result<Option<R>, emulora_gpu::output::OutputError> {
+        let space = stages::scanning::output_space(&self.params.io.output_color_space);
+        if self.requires_output_color_space(space) {
+            return Ok(None);
+        }
+        self.try_with_prepared_params(image, consume)
+    }
+
+    /// Prepare a resident render together with its output primaries. Pass the
+    /// space to the color-space-aware WgpuBackend methods for wide-gamut output.
+    pub fn try_with_resident_color_params<R>(
+        &self,
+        image: &ImageBuf,
+        consume: impl FnOnce(
+            &emulora_gpu::FilmChainParams<'_>,
+            emulora_math::colorspace::RgbColorSpace,
+        ) -> R,
+    ) -> Result<Option<R>, emulora_gpu::OutputRequestError> {
+        let space = stages::scanning::output_space(&self.params.io.output_color_space);
+        emulora_gpu::OutputRequestError::check_color_output(
+            space,
+            self.params.io.output_cctf_encoding,
+        )?;
+        Ok(self.try_with_prepared_params(image, |params| consume(params, space))?)
+    }
+
+    fn try_with_prepared_params<R>(
+        &self,
+        image: &ImageBuf,
+        consume: impl FnOnce(&emulora_gpu::FilmChainParams<'_>) -> R,
+    ) -> Result<Option<R>, emulora_gpu::OutputError> {
         emulora_gpu::output::validate_rgb_image(image)?;
-        let border = self.prepare_border_135(image)?;
+        let border = self.prepare_border_135([image.width, image.height])?;
         if self.tc_lut.is_none() && self.mallett_core.is_none() {
             return if border.is_some() {
                 Err(emulora_gpu::OutputError::UnsupportedFilmBorder)
@@ -1169,9 +1231,14 @@ impl Pipeline {
         Ok(self.with_gpu_params(image, border, &color_ref, consume))
     }
 
+    fn requires_output_color_space(&self, space: emulora_math::colorspace::RgbColorSpace) -> bool {
+        space != emulora_math::colorspace::RgbColorSpace::Srgb
+            && (self.params.io.output_cctf_encoding || self.output_gamut.is_perceptual())
+    }
+
     fn prepare_border_135(
         &self,
-        image: &ImageBuf,
+        dimensions: [u32; 2],
     ) -> Result<Option<emulora_gpu::FilmBorderGpuParams>, emulora_gpu::output::OutputError> {
         if self.params.film_render.negative_silver()
             != self
@@ -1208,10 +1275,7 @@ impl Pipeline {
             return Err(emulora_gpu::OutputError::CameraFilterRequiresSpectral);
         }
         if let Some(border) = self.params.border_135 {
-            let mut prepared = border.prepare_gpu(
-                [image.width, image.height],
-                self.params.camera.film_format_mm,
-            )?;
+            let mut prepared = border.prepare_gpu(dimensions, self.params.camera.film_format_mm)?;
             // Shoulder fog originates on the film side of the lens. The
             // bordered kernel encodes it as neutral input to the same front.
             if let Some(b) = &mut prepared
@@ -1225,34 +1289,8 @@ impl Pipeline {
         Ok(None)
     }
 
-    /// Resize the working image by `io.upscale_factor` (bicubic), mirroring
-    /// Python's `ResizingService.crop_and_rescale`. No-op at factor 1.0.
-    /// Lets callers trade resolution for speed (the whole pipeline, and the
-    /// diffusion-filter kernel, scale with the image).
-    fn rescale_working(&self, image: ImageBuf) -> ImageBuf {
-        use emulora_math::precision::{Scalar, from_f32, to_f32};
-        let uf = self.params.io.upscale_factor;
-        if uf <= 0.0 || (uf - 1.0).abs() < 1e-6 {
-            return image;
-        }
-        let new_w = (((image.width as f32) * uf).round() as u32).max(1);
-        let new_h = (((image.height as f32) * uf).round() as u32).max(1);
-        if new_w == image.width && new_h == image.height {
-            return image;
-        }
-        let f32buf: Vec<f32> = image.data.iter().map(|&v| to_f32(v)).collect();
-        let src =
-            image::ImageBuffer::<image::Rgb<f32>, _>::from_raw(image.width, image.height, f32buf)
-                .expect("ImageBuf dims match its data length");
-        let dst =
-            image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::CatmullRom);
-        let data: Vec<Scalar> = dst.into_raw().into_iter().map(from_f32).collect();
-        tracing::info!(
-            from = format!("{}x{}", image.width, image.height),
-            to = format!("{new_w}x{new_h}"),
-            "pipeline: rescaled working image"
-        );
-        ImageBuf::from_data(new_w, new_h, data)
+    fn resized_working(&self, image: &ImageBuf) -> Option<ImageBuf> {
+        resize_working_image(image, self.params.io.upscale_factor)
     }
 
     fn run_resident(
@@ -1262,10 +1300,15 @@ impl Pipeline {
         color_ref: &crate::color_reference::ColorReference,
         options: emulora_gpu::FilmRenderOptions<'_>,
     ) -> Result<Option<ImageBuf>, emulora_gpu::OutputError> {
-        let border = self.prepare_border_135(image)?;
+        let border = self.prepare_border_135([image.width, image.height])?;
+        let space = stages::scanning::output_space(&self.params.io.output_color_space);
         let out = self
             .with_gpu_params(image, border, color_ref, |params| {
-                backend.try_run_film_chain_with_options(params, options)
+                if self.requires_output_color_space(space) {
+                    backend.try_run_film_chain_in_color_space(params, space, options)
+                } else {
+                    backend.try_run_film_chain_with_options(params, options)
+                }
             })
             .transpose()?
             .flatten();
@@ -1281,13 +1324,11 @@ impl Pipeline {
         }))
     }
 
-    fn with_gpu_params<R>(
+    fn prepare_gpu_front(
         &self,
         image: &ImageBuf,
-        border_135: Option<emulora_gpu::FilmBorderGpuParams>,
-        color_ref: &crate::color_reference::ColorReference,
-        consume: impl FnOnce(&emulora_gpu::FilmChainParams<'_>) -> R,
-    ) -> Option<R> {
+        filming_exposure_correction: f64,
+    ) -> Option<emulora_gpu::FrontPass<'_>> {
         if self.tc_lut.is_none() && self.mallett_core.is_none() {
             return None;
         }
@@ -1319,7 +1360,7 @@ impl Pipeline {
         // upsamplers are homogeneous in the input RGB, folding it into the
         // exposure scale is equivalent. 1.0 (no-op) on every path except a
         // corrected slide scan.
-        exposure_scale_f64 *= color_ref.filming_exposure_correction;
+        exposure_scale_f64 *= filming_exposure_correction;
         let fold_exposure = |m: &mut [[f64; 3]; 3]| {
             if (exposure_scale_f64 - 1.0).abs() > 1e-9 {
                 for row in m.iter_mut() {
@@ -1332,7 +1373,7 @@ impl Pipeline {
 
         // Front pass: hanatos TC LUT lookup, or the mallett 3×3 matmul
         // (`core · M_cs`, same fold as the CPU `expose` dispatch).
-        let front = if let Some(tc_lut) = self.tc_lut.as_ref() {
+        Some(if let Some(tc_lut) = self.tc_lut.as_ref() {
             let ref_illuminant = select_illuminant(&self.front_illuminant);
             let mut rgb_to_adapted = emulora_math::spectral::build_rgb_to_adapted_xyz(
                 &self.params.io.input_color_space,
@@ -1349,7 +1390,17 @@ impl Pipeline {
             let mut matrix = crate::mallett::film_matrix(core, &self.params.io.input_color_space);
             fold_exposure(&mut matrix);
             emulora_gpu::FrontPass::Mallett2019 { matrix }
-        };
+        })
+    }
+
+    fn with_gpu_params<R>(
+        &self,
+        image: &ImageBuf,
+        border_135: Option<emulora_gpu::FilmBorderGpuParams>,
+        color_ref: &crate::color_reference::ColorReference,
+        consume: impl FnOnce(&emulora_gpu::FilmChainParams<'_>) -> R,
+    ) -> Option<R> {
+        let front = self.prepare_gpu_front(image, color_ref.filming_exposure_correction)?;
 
         // Film density curves: normalized (filming.develop subtracts nanmin).
         let film_log_exp = self.film.log_exposure_f64();
@@ -1455,15 +1506,8 @@ impl Pipeline {
             emulora_math::spectral::colorspace_white_xyz_f64(&self.params.io.output_color_space);
         let adapt =
             emulora_math::colorspace::chromatic_adaptation_matrix_f64(viewing_white, output_white);
-        let base_xyz_to_rgb = match self.params.io.output_color_space.as_str() {
-            "sRGB" => emulora_math::colorspace::XYZ_TO_SRGB_F64,
-            "ProPhoto RGB" => emulora_math::colorspace::XYZ_TO_PROPHOTO_F64,
-            "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => {
-                emulora_math::colorspace::XYZ_TO_REC2020_F64
-            }
-            "ACES2065-1" => emulora_math::colorspace::XYZ_TO_ACES_F64,
-            _ => emulora_math::colorspace::XYZ_TO_SRGB_F64,
-        };
+        let base_xyz_to_rgb =
+            stages::scanning::output_space(&self.params.io.output_color_space).xyz_to_rgb();
         let mut scan_xyz_to_rgb = [[0.0f64; 3]; 3];
         for i in 0..3 {
             for j in 0..3 {
@@ -1824,22 +1868,62 @@ impl Pipeline {
         Some(consume(&params))
     }
 
-    /// After the GPU fast path returns linear RGB, apply sRGB encoding + clip
+    /// After a backend returns linear RGB, apply the output transfer and clip
     /// (the only post-scan op when no scanner blur/unsharp/glare is active).
     fn apply_post_scan(&self, mut rgb: ImageBuf) -> ImageBuf {
         use emulora_math::precision::from_f64;
         use rayon::prelude::*;
         let zero = from_f64(0.0);
         let one = from_f64(1.0);
-        if self.params.io.output_cctf_encoding {
-            rgb.data.par_iter_mut().for_each(|v| {
-                *v = emulora_math::precision::srgb_encode((*v).clamp(zero, one));
-            });
-        } else {
-            rgb.data
-                .par_iter_mut()
-                .for_each(|v| *v = (*v).clamp(zero, one));
-        }
+        let space = stages::scanning::output_space(&self.params.io.output_color_space);
+        let transfer =
+            stages::scanning::output_transfer(space, self.params.io.output_cctf_encoding);
+        rgb.data.par_iter_mut().for_each(|v| {
+            *v = transfer.encode((*v).clamp(zero, one));
+        });
         rgb
+    }
+}
+
+/// Change working resolution with the same filter used by the film pipeline.
+/// Borrow the original samples in the default f32 build.
+pub fn resize_working_image(image: &ImageBuf, factor: f32) -> Option<ImageBuf> {
+    let [new_w, new_h] = working_dimensions(image, factor);
+    if [new_w, new_h] == [image.width, image.height] {
+        return None;
+    }
+    #[cfg(not(feature = "precision-f64"))]
+    let data = &image.data;
+    #[cfg(feature = "precision-f64")]
+    let data: Vec<f32> = image
+        .data
+        .iter()
+        .copied()
+        .map(emulora_math::precision::to_f32)
+        .collect();
+    let src = image::ImageBuffer::<image::Rgb<f32>, _>::from_raw(
+        image.width,
+        image.height,
+        data.as_slice(),
+    )
+    .expect("ImageBuf dims match its data length");
+    let dst = image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::CatmullRom);
+    let data = emulora_math::precision::from_f32_vec(dst.into_raw());
+    tracing::info!(
+        from = format!("{}x{}", image.width, image.height),
+        to = format!("{new_w}x{new_h}"),
+        "pipeline: rescaled working image"
+    );
+    Some(ImageBuf::from_data(new_w, new_h, data))
+}
+
+fn working_dimensions(image: &ImageBuf, factor: f32) -> [u32; 2] {
+    if factor <= 0.0 || (factor - 1.0).abs() < 1e-6 {
+        [image.width, image.height]
+    } else {
+        [
+            ((image.width as f32 * factor).round() as u32).max(1),
+            ((image.height as f32 * factor).round() as u32).max(1),
+        ]
     }
 }

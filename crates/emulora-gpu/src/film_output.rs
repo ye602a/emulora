@@ -1,6 +1,8 @@
 //! Consumers of the completed physical-chain image. The physical passes live
 //! in one implementation; these methods only choose the final transfer route.
 use super::*;
+use crate::OutputRequestError;
+use emulora_math::colorspace::RgbColorSpace;
 use wgpu::util::DeviceExt;
 
 /// A mapping registered on the same submission as the output writes. The
@@ -28,8 +30,55 @@ impl WgpuBackend {
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
     ) -> Result<ImageBuf, OutputError> {
+        self.read_film_input(FilmInput::Single(p), RgbColorSpace::Srgb, options, region)
+    }
+
+    /// Render with the transfer and gamut of the explicitly supplied output space.
+    pub fn run_film_chain_region_in_color_space(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+    ) -> Result<ImageBuf, OutputRequestError> {
+        OutputRequestError::check_color_output(space, p.output_cctf_encoding)?;
+        Ok(self.read_film_input(FilmInput::Single(p), space, options, region)?)
+    }
+
+    /// Prepare each layer on this device and read back the one finished frame.
+    /// Layer matrices must use the same spectral basis as `params.front`.
+    pub fn run_multiple_exposures(
+        &self,
+        params: &crate::FilmChainParams<'_>,
+        layers: &[crate::PreparedExposureLayer<'_>],
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<ImageBuf, OutputRequestError> {
+        options.check_cancelled()?;
+        OutputRequestError::check_color_output(space, params.output_cctf_encoding)?;
+        let first = crate::validate_exposure_layers(layers.iter().map(|layer| layer.exposure))?;
+        let expected = [params.image.width, params.image.height];
+        let actual = [first.width, first.height];
+        if actual != expected {
+            return Err(OutputRequestError::ExposureSizeMismatch {
+                layer: 0,
+                expected,
+                actual,
+            });
+        }
+        Ok(self.read_film_input(FilmInput::Multiple(params, layers), space, options, None)?)
+    }
+
+    pub(super) fn read_film_input(
+        &self,
+        input: FilmInput<'_, '_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+    ) -> Result<ImageBuf, OutputError> {
         self.with_film_output_impl(
-            p,
+            input,
+            space,
             options,
             region,
             |_, encoder, output| {
@@ -40,10 +89,15 @@ impl WgpuBackend {
                 ))
             },
             |(readback, width, height)| {
-                let samples: Vec<f32> = self.read_completed_output(&readback, |bytes| {
-                    bytemuck::cast_slice(bytes).to_vec()
+                let samples = self.read_completed_output(&readback, |bytes| {
+                    let source: &[f32] = bytemuck::cast_slice(bytes);
+                    #[cfg(not(feature = "precision-f64"))]
+                    let samples = source.to_vec();
+                    #[cfg(feature = "precision-f64")]
+                    let samples = source.iter().copied().map(f64::from).collect();
+                    samples
                 })?;
-                Ok(ImageBuf::from_data(width, height, f32_to_scalars(samples)))
+                Ok(ImageBuf::from_data(width, height, samples))
             },
         )
     }
@@ -56,8 +110,31 @@ impl WgpuBackend {
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
     ) -> Result<Rgb16Image, OutputError> {
+        self.read_film_rgb16(p, RgbColorSpace::Srgb, options, region)
+    }
+
+    /// Render and pack RGB16 for the explicitly supplied output space.
+    pub fn run_film_chain_rgb16_in_color_space(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+    ) -> Result<Rgb16Image, OutputRequestError> {
+        OutputRequestError::check_color_output(space, p.output_cctf_encoding)?;
+        Ok(self.read_film_rgb16(p, space, options, region)?)
+    }
+
+    fn read_film_rgb16(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+    ) -> Result<Rgb16Image, OutputError> {
         self.with_film_output_impl(
-            p,
+            FilmInput::Single(p),
+            space,
             options,
             region,
             |_, encoder, output| {
@@ -110,7 +187,32 @@ impl WgpuBackend {
             FilmOutput<'_>,
         ) -> Result<R, OutputError>,
     ) -> Result<R, OutputError> {
-        self.with_film_output_impl(p, options, region, consume, Ok)
+        self.with_film_output_impl(
+            FilmInput::Single(p),
+            RgbColorSpace::Srgb,
+            options,
+            region,
+            consume,
+            Ok,
+        )
+    }
+
+    /// Scoped output with the transfer and gamut of the supplied space. The
+    /// consumer already has that space and receives the applied encoding flag.
+    pub fn with_film_output_in_color_space<R>(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+        consume: impl FnOnce(
+            &wgpu::Device,
+            &mut wgpu::CommandEncoder,
+            FilmOutput<'_>,
+        ) -> Result<R, OutputError>,
+    ) -> Result<R, OutputRequestError> {
+        OutputRequestError::check_color_output(space, p.output_cctf_encoding)?;
+        Ok(self.with_film_output_impl(FilmInput::Single(p), space, options, region, consume, Ok)?)
     }
 
     fn stage_output_readback(

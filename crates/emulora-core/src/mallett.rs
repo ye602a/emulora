@@ -546,6 +546,14 @@ const M_CS_ACES2065_1: [[f64; 3]; 3] = [
 pub fn input_cs_to_srgb(color_space: &str) -> [[f64; 3]; 3] {
     match color_space {
         "sRGB" => M_CS_SRGB,
+        "Display P3" => matmul3(
+            emulora_math::colorspace::XYZ_TO_SRGB_F64,
+            emulora_math::colorspace::DISPLAY_P3_TO_XYZ_F64,
+        ),
+        "Adobe RGB" | "Adobe RGB (1998)" => matmul3(
+            emulora_math::colorspace::XYZ_TO_SRGB_F64,
+            emulora_math::colorspace::ADOBE_RGB_TO_XYZ_F64,
+        ),
         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => M_CS_REC2020,
         "ACES2065-1" => M_CS_ACES2065_1,
         _ => M_CS_PROPHOTO,

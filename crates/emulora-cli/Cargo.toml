@@ -37,3 +37,6 @@ tracing-subscriber.workspace = true
 rayon.workspace = true
 emulora-photo-input.workspace = true
 tempfile = "3"
+
+[dev-dependencies]
+tiff = "0.11.3"

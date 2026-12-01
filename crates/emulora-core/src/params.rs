@@ -666,10 +666,13 @@ pub struct IoParams {
     pub output_color_space: String,
     #[serde(default = "default_true")]
     pub output_cctf_encoding: bool,
+    /// Legacy recipe field. Cropping is supplied separately by the host.
     #[serde(default)]
     pub crop: bool,
+    /// Legacy recipe field. The render pipeline ignores this value.
     #[serde(default = "default_crop_center")]
     pub crop_center: [f32; 2],
+    /// Legacy recipe field. The render pipeline ignores this value.
     #[serde(default = "default_crop_size")]
     pub crop_size: [f32; 2],
     #[serde(default = "default_one")]
@@ -767,6 +770,7 @@ pub struct SettingsParams {
     pub apply_hanatos2025_adaptation_window: bool,
     #[serde(default)]
     pub apply_hanatos2025_adaptation_surface: bool,
+    /// Reserved for recipe compatibility. A spectral recipe requires zero here.
     #[serde(default)]
     pub spectral_gaussian_blur: f32,
     #[serde(default)]
@@ -775,10 +779,13 @@ pub struct SettingsParams {
     pub use_scanner_lut: bool,
     #[serde(default = "default_17")]
     pub lut_resolution: u32,
+    /// Legacy recipe field. The render pipeline ignores this value.
     #[serde(default)]
     pub use_fast_stats: bool,
+    /// Legacy recipe field. Preview sizing is controlled by the host.
     #[serde(default = "default_640")]
     pub preview_max_size: u32,
+    /// Legacy recipe field. The render pipeline ignores this value.
     #[serde(default)]
     pub preview_mode: bool,
     #[serde(default = "default_true")]

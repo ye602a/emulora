@@ -59,6 +59,39 @@ pub enum OutputError {
     ReductionAccumulatorOverflow,
 }
 
+/// Errors for the new color-aware and multiple-exposure entry points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum OutputRequestError {
+    #[error("multiple exposure requires at least one image layer")]
+    EmptyExposureLayers,
+    #[error("exposure layer {layer} has dimensions {actual:?}, expected {expected:?}")]
+    ExposureSizeMismatch {
+        layer: usize,
+        expected: [u32; 2],
+        actual: [u32; 2],
+    },
+    #[error("exposure layer {layer} weight must be finite and nonnegative")]
+    InvalidExposureWeight { layer: usize },
+    #[error("ACES2065-1 output is linear and cannot enable CCTF encoding")]
+    LinearOnlyOutput,
+    #[error(transparent)]
+    Render(#[from] OutputError),
+}
+
+impl OutputRequestError {
+    /// ACES2065-1 represents scene-linear AP0 samples.
+    pub fn check_color_output(
+        space: emulora_math::colorspace::RgbColorSpace,
+        encoded: bool,
+    ) -> Result<(), Self> {
+        if encoded && space == emulora_math::colorspace::RgbColorSpace::Aces2065 {
+            return Err(Self::LinearOnlyOutput);
+        }
+        Ok(())
+    }
+}
+
 /// Interleaved R, G, B 16-bit codes, with exactly width * height * 3 samples.
 /// The internal packed GPU padding word is never exposed as an image channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,7 +112,7 @@ pub struct FilmOutput<'a> {
     pub buffer: &'a wgpu::Buffer,
     pub width: u32,
     pub height: u32,
-    /// Mirrors the original chain's final optional sRGB transfer encoding.
+    /// Whether the final transfer encoding for the requested color space was applied.
     pub cctf_encoding: bool,
 }
 

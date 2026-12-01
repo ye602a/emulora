@@ -38,8 +38,8 @@ fn spectral_refresh_matches_fresh_print_and_rejects_stale_calibration() {
     for (input, output, encode, algorithm) in [
         ("AdobeRGB", "sRGB", true, "off"),
         ("sRGB", "typo", false, "off"),
-        ("sRGB", "Rec2020", true, "off"),
-        ("sRGB", "Rec2020", false, "cam16ucs"),
+        ("sRGB", "ACES2065-1", true, "off"),
+        ("sRGB", "ACES2065-1", false, "cam16ucs"),
         ("sRGB", "sRGB", true, "unimplemented"),
     ] {
         let mut invalid = p.clone();

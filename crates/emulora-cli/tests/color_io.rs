@@ -1,0 +1,137 @@
+use std::{path::Path, process::Command};
+
+use emulora_math::{colorspace::RgbColorSpace, precision::TransferFunction};
+use emulora_photo_input::{PhotoColor, PhotoFormat, PhotoPixels, load_photo};
+use image::ImageDecoder;
+use serde_json::json;
+
+fn assert_embedded_profile(path: &Path, expected: &[u8]) {
+    let actual = if path.extension().unwrap() == "tiff" {
+        use tiff::tags::{Tag, Type, ValueBuffer};
+        let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let mut decoder = tiff::decoder::Decoder::new(file).unwrap();
+        let mut profile = ValueBuffer::empty(Type::UNDEFINED);
+        assert!(
+            decoder
+                .image_ifd()
+                .find_tag_buf(Tag::IccProfile, &mut profile)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(profile.data_type(), Type::UNDEFINED);
+        assert_eq!(decoder.colortype().unwrap(), tiff::ColorType::RGB(16));
+        profile.as_bytes().to_vec()
+    } else {
+        let mut decoder = image::ImageReader::open(path)
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        decoder.icc_profile().unwrap().unwrap()
+    };
+    // Profile generation time is the only field that varies per export.
+    assert_eq!(actual[..24], expected[..24], "ICC header in {path:?}");
+    assert!(actual[36..] == expected[36..], "ICC tags in {path:?}");
+}
+
+fn render(input: &Path, output: &Path, recipe: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_emulora"))
+        .env("EMULORA_BACKEND", "cpu")
+        .arg("process")
+        .arg(input)
+        .arg("--film")
+        .arg("kodak_portra_400")
+        .arg("--paper")
+        .arg("kodak_portra_endura")
+        .arg("--data-dir")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))
+        .arg("--params")
+        .arg(recipe)
+        .arg("-o")
+        .arg(output)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn cli_embeds_color_profiles_in_png_jpeg_and_rgb16_tiff() {
+    let scratch = tempfile::tempdir().unwrap();
+    let input = scratch.path().join("输入 样张.png");
+    let recipe = scratch.path().join("settings.json");
+    let pixels = [150, 80, 240, 32, 140, 75, 199, 210, 89, 44, 112, 161];
+    let p3 = PhotoColor::output("Display P3", true).unwrap();
+    PhotoFormat::Png
+        .write(&input, p3, 2, 2, PhotoPixels::Rgb8(&pixels))
+        .unwrap();
+    let read = load_photo(&input).unwrap();
+    assert_eq!(read.primaries.color_space(), Some(RgbColorSpace::DisplayP3));
+    assert_eq!(read.pixels.width, 2);
+
+    for space in RgbColorSpace::ALL {
+        let encoded = space != RgbColorSpace::Aces2065;
+        let params = json!({
+            "camera": {"auto_exposure": false},
+            "io": {
+                "output_color_space": space.name(),
+                "output_cctf_encoding": encoded,
+                "output_gamut_compress": {"algorithm": "off"}
+            }
+        });
+        std::fs::write(&recipe, params.to_string()).unwrap();
+        let expected = PhotoColor::output(space.name(), encoded)
+            .unwrap()
+            .icc_profile()
+            .unwrap();
+        for extension in ["png", "jpg", "tiff"] {
+            let output = scratch
+                .path()
+                .join(format!("输出 {}.{extension}", space.name()));
+            let run = render(&input, &output, &recipe);
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_embedded_profile(&output, &expected);
+            assert_eq!(
+                load_photo(&output).unwrap().primaries.color_space(),
+                Some(space)
+            );
+        }
+    }
+}
+
+#[test]
+fn linear_wide_export_keeps_linear_icc_and_aces_refuses_encoding() {
+    let scratch = tempfile::tempdir().unwrap();
+    let input = scratch.path().join("sample.png");
+    let output = scratch.path().join("linear.tiff");
+    let recipe = scratch.path().join("settings.json");
+    image::RgbImage::from_pixel(2, 2, image::Rgb([160, 95, 180]))
+        .save(&input)
+        .unwrap();
+    let mut params = json!({
+        "camera": {"auto_exposure": false},
+        "io": {"output_color_space": "Adobe RGB", "output_cctf_encoding": false}
+    });
+    std::fs::write(&recipe, params.to_string()).unwrap();
+    let run = render(&input, &output, &recipe);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let expected = PhotoColor {
+        space: RgbColorSpace::AdobeRgb,
+        transfer: TransferFunction::Linear,
+    };
+    assert_embedded_profile(&output, &expected.icc_profile().unwrap());
+    let saved = std::fs::read(&output).unwrap();
+
+    params["io"]["output_color_space"] = "ACES2065-1".into();
+    params["io"]["output_cctf_encoding"] = true.into();
+    std::fs::write(&recipe, params.to_string()).unwrap();
+    let run = render(&input, &output, &recipe);
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("ACES2065-1 output is linear"));
+    assert_eq!(std::fs::read(&output).unwrap(), saved);
+}

@@ -26,10 +26,40 @@ accepts a shared host submission gate.
 
 The lockfile resolves wgpu 30.0.1 and eframe/egui 0.37.0. Vulkan is the validated
 physical-engine backend; precise large-radius grain additionally requires
-`PASSTHROUGH_SHADERS`. The GUI dependency graph can enable additional platform
-backends through Cargo feature unification. Their availability does not establish
-physical-pipeline qualification. Standalone GUI and compute currently create
-separate devices; a common dependency version alone does not establish shared-device use.
+`PASSTHROUGH_SHADERS`. The standalone GUI defaults to eframe's wgpu renderer.
+On Windows and Linux it prefers a surface-compatible Vulkan adapter that meets
+the film requirements. eframe requests the engine's features and limits on
+that adapter and passes the same device and queue to the film worker. The
+window event loop and worker submissions use a shared gate to coordinate
+surface reconfiguration.
+
+An adapter without the required Vulkan capabilities uses the CPU film preview
+and shows a notice in the controls. This also covers the usual Metal window
+on macOS, where the GUI retains Metal color management. `EMULORA_BACKEND=cpu`
+explicitly selects CPU compute. `EMULORA_GUI_RENDERER=glow` selects the OpenGL
+compositor and retains standalone engine backend selection.
+
+## Multiple exposure
+
+Call `Pipeline::try_process_multiple_exposures` with a slice of
+`emulora_core::pipeline::ExposureLayer { image, weight }`, the chosen backend,
+and `FilmRenderOptions`. Supply aligned images with the same dimensions and
+the scene-linear RGB primaries declared in the recipe. The normal working
+resolution applies to every layer. If auto-exposure is enabled, the camera
+meters each layer separately.
+
+Each layer runs through spectral conversion, camera filters, highlight boost,
+diffusion, lens blur and halation. Its weight multiplies the resulting linear
+film exposure. A factor of two is +1 EV, half is -1 EV, and zero contributes
+no light. The weights are additive. The combined exposure goes through the
+log conversion, density curves, DIR, grain, and print or scan once.
+
+The Vulkan chain accumulates on-device and reads back only the finished image.
+It stages at most two layers per submission, reuses the optical working planes,
+and develops directly from the accumulated exposure buffer. The supplied source identity is ignored for this request. Multiple
+exposures leave the single-frame density snapshot, counters and publication
+tickets alone. The existing limitation on CPU rendering of physical film
+borders also applies here.
 
 ## Runtime cost
 
@@ -78,6 +108,16 @@ chain. It can copy or compute into its own destination without a full f32 CPU
 readback. The borrowed source plane remains engine-owned and cannot be retained
 for a later submission. Publish the host-owned destination only after the whole
 render returns `Ok`; the callback is an encoding boundary, not completion.
+
+For non-sRGB transfer encoding or perceptual gamut compression, prepare the
+chain with `Pipeline::try_with_resident_color_params` and pass its output
+space to the corresponding WgpuBackend `*_in_color_space` method. The
+original params-only entry points retain the sRGB transfer/gamut contract
+and continue to support linear outputs that do not need a perceptual gamut
+transform, including calibrated linear AP0 negative scans. For recipes using
+new color options, the legacy parameter-preparation method returns no route.
+The new color and multiple-exposure methods use `OutputRequestError`, which can
+also wrap the existing `OutputError` from rendering.
 Cancellation is cooperative. Submitted commands finish before resources are
 released, and cancellation cannot retract GPU writes already executed.
 

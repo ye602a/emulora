@@ -11,6 +11,7 @@ use emulora_gpu::{
     wgpu_backend::WgpuBackend,
 };
 use emulora_math::{
+    colorspace::RgbColorSpace,
     image::ImageBuf,
     precision::{from_f32, to_f32},
 };
@@ -90,6 +91,137 @@ fn assert_pixels_equal(left: &ImageBuf, right: &ImageBuf) {
             .map(|v| v.to_bits())
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn legacy_recipe_fields_round_trip_without_affecting_rendered_pixels() {
+    let mut pipeline = pipeline(true);
+    let input = fixture(17, 11, false);
+    let mut recipe = serde_json::to_value(&pipeline.params).unwrap();
+    recipe["settings"]["use_fast_stats"] = true.into();
+    recipe["settings"]["preview_max_size"] = 8.into();
+    recipe["settings"]["preview_mode"] = true.into();
+    recipe["io"]["crop"] = true.into();
+    recipe["io"]["crop_center"] = serde_json::json!([0.25, 0.75]);
+    recipe["io"]["crop_size"] = serde_json::json!([0.5, 0.25]);
+    let updated: RuntimeParams = serde_json::from_value(recipe.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&updated).unwrap(), recipe);
+
+    let cpu = emulora_gpu::cpu_backend::CpuBackend;
+    let before_cpu = pipeline.try_process(input.clone(), &cpu).unwrap();
+    let gpu = backend();
+    let render_gpu = |pipeline: &Pipeline, gpu: &WgpuBackend| {
+        pipeline
+            .process_resident_with_options(&input, gpu, Default::default())
+            .unwrap()
+            .unwrap()
+    };
+    let before_gpu = gpu.as_ref().map(|gpu| render_gpu(&pipeline, gpu));
+
+    assert!(pipeline.refresh_in_place(updated));
+    assert_pixels_equal(
+        &before_cpu,
+        &pipeline.try_process(input.clone(), &cpu).unwrap(),
+    );
+    if let Some((gpu, before_gpu)) = gpu.as_ref().zip(before_gpu) {
+        assert_pixels_equal(&before_gpu, &render_gpu(&pipeline, gpu));
+    }
+}
+
+#[test]
+fn wide_gamut_transfers_and_gamut_mapping_match_cpu_and_vulkan() {
+    let Some(gpu) = backend() else {
+        return;
+    };
+    let cpu = emulora_gpu::cpu_backend::CpuBackend;
+    let mut pipeline = pipeline(true);
+    let input = fixture(17, 11, false);
+    let mut config = pipeline.params.clone();
+    config.film_render.grain.active = false;
+    config.film_render.halation.active = false;
+    config.print_render.glare.active = false;
+    config.scanner.unsharp_mask = [0.0; 2];
+    config.scanner.lens_blur = 0.0;
+    config.io.output_gamut_compress.algorithm = "cam16ucs".into();
+
+    let render = |pipeline: &Pipeline| {
+        pipeline
+            .process_resident_with_options(&input, &gpu, options(190))
+            .unwrap()
+            .unwrap()
+    };
+    let mut previous = None;
+    for space in [
+        RgbColorSpace::Srgb,
+        RgbColorSpace::DisplayP3,
+        RgbColorSpace::AdobeRgb,
+        RgbColorSpace::ProPhotoRgb,
+        RgbColorSpace::Rec2020,
+    ] {
+        config.io.output_color_space = space.name().into();
+        config.io.output_cctf_encoding = true;
+        assert!(
+            pipeline.refresh_in_place(config.clone()),
+            "prepare {space:?}"
+        );
+        let encoded = render(&pipeline);
+        let cpu_image = pipeline.try_process(input.clone(), &cpu).unwrap();
+        let max_error = f32_values(&encoded)
+            .into_iter()
+            .zip(f32_values(&cpu_image))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_error < 0.0005,
+            "{space:?} CPU / Vulkan max channel error {max_error}"
+        );
+        if let Some(previous) = previous {
+            assert_ne!(
+                encoded.data, previous,
+                "output matrix must change for {space:?}"
+            );
+        }
+        previous = Some(encoded.data.clone());
+
+        let typed = pipeline
+            .try_with_resident_color_params(&input, |params, selected| {
+                assert_eq!(selected, space);
+                gpu.run_film_chain_region_in_color_space(params, selected, options(190), None)
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_pixels_equal(&encoded, &typed);
+        let invalid = pipeline
+            .try_with_resident_color_params(&input, |params, _| {
+                gpu.run_film_chain_region_in_color_space(
+                    params,
+                    RgbColorSpace::Aces2065,
+                    options(190),
+                    None,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            invalid.err(),
+            Some(emulora_gpu::OutputRequestError::LinearOnlyOutput)
+        );
+        if space != RgbColorSpace::Srgb {
+            assert_eq!(pipeline.try_with_resident_params(&input, |_| ()), Ok(None),);
+        }
+
+        config.io.output_cctf_encoding = false;
+        assert!(pipeline.refresh_in_place(config.clone()));
+        let linear = render(&pipeline);
+        for (actual, linear) in encoded.data.into_iter().zip(linear.data) {
+            let expected = space.transfer().encode(linear);
+            assert!(
+                (to_f32(actual) - to_f32(expected)).abs() < 2e-6,
+                "{space:?} shader transfer"
+            );
+        }
+    }
 }
 
 fn crop_reference(full: &ImageBuf, view: DisplayRegion) -> ImageBuf {

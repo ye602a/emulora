@@ -22,8 +22,10 @@ struct Params {
     // x=threshold, y=limit, z=power, w=enable. One-sided lightness
     // compression applied before the C_max lookup.
     lightness: vec4<f32>,
-    // x=l_white (perceptual white), y=l_min, z=l_max (table L-axis bounds).
+    // x=l_white, y=l_min, z=l_max, w=use the supplied wide-gamut matrices.
     lspace: vec4<f32>,
+    rgb_to_xyz: array<vec4<f32>, 3>,
+    xyz_to_rgb: array<vec4<f32>, 3>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -263,7 +265,10 @@ fn compress_aces_rgc(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
-    let xyz = mv(RGB2XYZ_R0, RGB2XYZ_R1, RGB2XYZ_R2, rgb);
+    var xyz = mv(RGB2XYZ_R0, RGB2XYZ_R1, RGB2XYZ_R2, rgb);
+    if params.lspace.w != 0.0 {
+        xyz = mv(params.rgb_to_xyz[0].xyz, params.rgb_to_xyz[1].xyz, params.rgb_to_xyz[2].xyz, rgb);
+    }
     var lab: vec3<f32>;
     if params.mode == 3u {
         lab = xyz_to_cam16ucs(xyz);
@@ -299,6 +304,9 @@ fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
         xyz_new = cam16ucs_to_xyz(lab_new);
     } else {
         xyz_new = oklab_to_xyz(lab_new);
+    }
+    if params.lspace.w != 0.0 {
+        return mv(params.xyz_to_rgb[0].xyz, params.xyz_to_rgb[1].xyz, params.xyz_to_rgb[2].xyz, xyz_new);
     }
     return mv(XYZ2RGB_R0, XYZ2RGB_R1, XYZ2RGB_R2, xyz_new);
 }
