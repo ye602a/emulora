@@ -44,16 +44,293 @@ pub(super) fn requires_iir(gp: &crate::GrainGpuParams) -> bool {
     GrainBlurPlan::new(gp).is_some_and(|plan| plan.requires_iir())
 }
 
+fn fir_data(sigmas: [f32; 3]) -> Option<Vec<f32>> {
+    sigmas.iter().any(|&s| s > 0.0 && s < 3.0).then(|| {
+        let mut data = vec![0.0; 3];
+        for c in 0..3 {
+            let s = if sigmas[c] < 3.0 {
+                f64::from(sigmas[c])
+            } else {
+                0.0
+            };
+            let radius = narrow_radius(sigmas[c]) as i32;
+            data[c] = radius as f32;
+            let kernel: Vec<f64> = (-radius..=radius)
+                .map(|x| {
+                    if radius == 0 {
+                        1.0
+                    } else {
+                        (-(x * x) as f64 / (2.0 * s * s)).exp()
+                    }
+                })
+                .collect();
+            let sum: f64 = kernel.iter().sum();
+            data.extend(kernel.iter().map(|x| (x / sum) as f32));
+        }
+        data
+    })
+}
+
+fn narrow_radius(s: f32) -> u32 {
+    if s > 0.0 && s < 3.0 {
+        (3.0 * f64::from(s) + 0.5).floor() as u32
+    } else {
+        0
+    }
+}
+
+pub(super) fn finite_halo(gp: &crate::GrainGpuParams) -> u32 {
+    let Some(plan) = GrainBlurPlan::new(gp) else {
+        return if gp.grain_blur > 0.4 {
+            fir_blur_radius(gp.grain_blur)
+        } else {
+            0
+        };
+    };
+    let radius = |s: [f32; 3]| s.into_iter().map(narrow_radius).max().unwrap_or(0);
+    let cloud = plan
+        .dye
+        .into_iter()
+        .flatten()
+        .map(radius)
+        .max()
+        .unwrap_or(0);
+    cloud.max(plan.micro.map_or(0, radius)) + radius(plan.grain)
+}
+
+#[derive(Clone, Copy)]
+enum Plane {
+    Density,
+    Noise,
+    Scratch,
+    Accumulator,
+    Baseline,
+}
+
+enum Step<'a> {
+    Pixel {
+        op: u32,
+        layer: u32,
+        values: [f32; 4],
+        constants: &'a [f32],
+        a: Plane,
+        b: Plane,
+        output_a: bool,
+    },
+    Blur {
+        sigmas: [f32; 3],
+        image: Plane,
+        mid: Plane,
+    },
+}
+
+fn steps(gp: &crate::GrainGpuParams) -> Vec<Step<'_>> {
+    use Plane::*;
+    let g = gp.layers.as_ref().expect("layered grain parameters");
+    let plan = GrainBlurPlan::new(gp).unwrap();
+    let mut steps = Vec::new();
+    let pixel = |op, layer, values, constants, a, b, output_a| Step::Pixel {
+        op,
+        layer,
+        values,
+        constants,
+        a,
+        b,
+        output_a,
+    };
+    if g.output_sampling.is_some() {
+        steps.push(pixel(7, 0, [0.; 4], &[0.], Density, Baseline, false));
+    }
+    let values = [0.0, 0.0, 0.0, gp.monochrome as u32 as f32];
+    if let Some(dye) = plan.dye {
+        for (layer, sigmas) in dye.into_iter().enumerate() {
+            steps.push(pixel(
+                1,
+                layer as u32,
+                values,
+                &g.packed,
+                Density,
+                Noise,
+                false,
+            ));
+            steps.push(Step::Blur {
+                sigmas,
+                image: Noise,
+                mid: Scratch,
+            });
+            steps.push(pixel(5, 0, [0.; 4], &[0.], Accumulator, Noise, true));
+        }
+        steps.push(pixel(7, 0, [0.; 4], &[0.], Accumulator, Density, false));
+    } else {
+        steps.push(pixel(0, 0, values, &g.packed, Density, Noise, true));
+    }
+    let micro = g.micro_sigma > 0.05;
+    if micro {
+        let sigma = ((1.0 + (g.micro_sigma as f64).powi(2)).ln()).sqrt();
+        steps.push(pixel(
+            4,
+            0,
+            [-0.5 * (sigma * sigma) as f32, sigma as f32, 0.0, 0.0],
+            &[0.],
+            Density,
+            Noise,
+            false,
+        ));
+        if let Some(sigmas) = plan.micro {
+            steps.push(Step::Blur {
+                sigmas,
+                image: Noise,
+                mid: Scratch,
+            });
+        }
+    }
+    steps.push(pixel(
+        6,
+        0,
+        [
+            gp.density_min[0],
+            gp.density_min[1],
+            gp.density_min[2],
+            micro as u32 as f32,
+        ],
+        &[0.],
+        Density,
+        Noise,
+        true,
+    ));
+    steps.push(Step::Blur {
+        sigmas: plan.grain,
+        image: Density,
+        mid: Noise,
+    });
+    if g.output_sampling.is_some() {
+        steps.push(pixel(8, 0, [0.; 4], &[0.], Baseline, Density, false));
+    }
+    steps
+}
+
+struct GrainDispatch<'a> {
+    backend: &'a WgpuBackend,
+    gp: &'a crate::GrainGpuParams,
+    size: [u32; 2],
+    reference: GrainReference,
+    coordinates: Option<&'a wgpu::Buffer>,
+}
+
+impl GrainDispatch<'_> {
+    fn job(
+        &self,
+        op: u32,
+        layer: u32,
+        values: [f32; 4],
+        data: &[f32],
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+    ) -> GrainJob {
+        let backend = self.backend;
+        let device = &backend.device;
+        let gp = self.gp;
+        let g = gp.layers.as_ref().unwrap();
+        let [width, height] = self.size;
+        let n = width * height;
+        let groups = n.div_ceil(256);
+        let x = groups.min(backend.device.limits().max_compute_workgroups_per_dimension);
+        let coordinates = self.coordinates;
+        let shader = backend.cached_pipeline(
+            if coordinates.is_some() {
+                tiled_shaders::random(tiled_shaders::LAYERED_GRAIN)
+            } else {
+                tiled_shaders::LAYERED_GRAIN
+            },
+            &[
+                wgpu::BufferBindingType::Uniform,
+                wgpu::BufferBindingType::Storage { read_only: false },
+                wgpu::BufferBindingType::Storage { read_only: false },
+                wgpu::BufferBindingType::Storage { read_only: true },
+                wgpu::BufferBindingType::Uniform,
+            ][..4 + usize::from(coordinates.is_some())],
+        );
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct Params {
+            shape: [u32; 4],
+            control: [u32; 4],
+            values: [f32; 4],
+            sampling: [f32; 4],
+            reference: GrainReference,
+        }
+        let params = Params {
+            reference: self.reference,
+            shape: [n, width, height, gp.base_seed],
+            control: [g.curve_len, g.positive as u32, op, layer],
+            values,
+            sampling: g.output_sampling.map_or([0.; 4], |v| [v[0], v[1], 1., 0.]),
+        };
+        let pb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("layered_grain_params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let db = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("layered_grain_constants"),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("layered_grain"),
+            layout: &shader.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pb.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dst.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: db.as_entire_binding(),
+                },
+                border_135_shaders::uniform_entry(coordinates, &pb, 4),
+            ][..4 + usize::from(coordinates.is_some())],
+        });
+        (
+            DispatchJob {
+                _params_buf: pb,
+                pipeline: shader,
+                bg,
+            },
+            (x, groups.div_ceil(x)),
+        )
+    }
+}
+
+fn encode_job(encoder: &mut wgpu::CommandEncoder, (job, groups): &GrainJob) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("multilayer_grain"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(&job.pipeline.pipeline);
+    pass.set_bind_group(0, &job.bg, &[]);
+    pass.dispatch_workgroups(groups.0, groups.1, 1);
+}
+
 pub(super) struct LayeredGrainState {
     jobs: Vec<GrainJob>,
     accumulator: Option<wgpu::Buffer>,
+    _scratch: Option<wgpu::Buffer>,
     _baseline: Option<wgpu::Buffer>,
 }
 
 impl LayeredGrainState {
     #[allow(
         clippy::too_many_arguments,
-        reason = "The pass takes the device, image geometry and GPU buffers directly."
+        reason = "Explicit GPU work buffers and geometry."
     )]
     pub(super) fn new(
         device: &wgpu::Device,
@@ -64,227 +341,358 @@ impl LayeredGrainState {
         b: &wgpu::Buffer,
         backend: &WgpuBackend,
         reference: GrainReference,
+        coordinates: Option<&wgpu::Buffer>,
+        tile: Option<&Tile<'_>>,
     ) -> Self {
         let g = gp.layers.as_ref().expect("layered grain parameters");
-        let blur_plan = GrainBlurPlan::new(gp).expect("layered grain parameters");
-        let shader = backend.cached_pipeline(
-            concat!(
-                include_str!("../../emulora-shaders/wgsl/grain_reference.wgsl"),
-                include_str!("../../emulora-shaders/wgsl/grain_layers.wgsl")
-            ),
-            &[
-                wgpu::BufferBindingType::Uniform,
-                wgpu::BufferBindingType::Storage { read_only: false },
-                wgpu::BufferBindingType::Storage { read_only: false },
-                wgpu::BufferBindingType::Storage { read_only: true },
-            ],
-        );
-        let n = width * height;
-        let total = n.div_ceil(256);
-        let x = total.min(65535);
-        let groups = (x, total.div_ceil(x));
-        let mut jobs = Vec::new();
-        let mut accumulator = None;
-        let add = |jobs: &mut Vec<GrainJob>,
-                   op: u32,
-                   layer: u32,
-                   values: [f32; 4],
-                   data: &[f32],
-                   src: &wgpu::Buffer,
-                   dst: &wgpu::Buffer| {
-            #[repr(C)]
-            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-            struct P {
-                shape: [u32; 4],
-                control: [u32; 4],
-                values: [f32; 4],
-                sampling: [f32; 4],
-                reference: GrainReference,
+        let plan = GrainBlurPlan::new(gp).unwrap();
+        let alloc = |slot| {
+            if let Some(tile) = tile {
+                return tile.scratch(device, slot);
             }
-            let params = P {
-                reference,
-                shape: [n, width, height, gp.base_seed],
-                control: [g.curve_len, g.positive as u32, op, layer],
-                values,
-                sampling: g.output_sampling.map_or([0.; 4], |v| [v[0], v[1], 1., 0.]),
-            };
-            let pb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("layered_grain_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let db = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("layered_grain_constants"),
-                contents: bytemuck::cast_slice(data),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("layered_grain"),
-                layout: &shader.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: pb.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: src.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: dst.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: db.as_entire_binding(),
-                    },
-                ],
-            });
-            jobs.push((
-                DispatchJob {
-                    _params_buf: pb,
-                    pipeline: shader.clone(),
-                    bg,
-                },
-                groups,
-            ));
-        };
-        let alloc = || {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("layered_grain_scratch"),
-                size: n as u64 * 12,
+                size: u64::from(width) * u64::from(height) * 12,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
-        let blur =
-            |jobs: &mut Vec<GrainJob>, sigmas: [f32; 3], src: &wgpu::Buffer, mid: &wgpu::Buffer| {
-                if sigmas.iter().all(|s| *s <= 0.0) {
-                    return;
-                }
-                // Lab runs FIR only for narrow channels, then IIR only for wide
-                // channels. Inactive channels pass through both separable stages.
-                if sigmas.iter().any(|s| *s > 0.0 && *s < 3.0) {
-                    let mut data = vec![0.0; 3];
-                    for c in 0..3 {
-                        // Lab uses scipy-compatible round(3*sigma) and reflect edges.
-                        let s = if sigmas[c] < 3.0 {
-                            sigmas[c] as f64
-                        } else {
-                            0.0
-                        };
-                        let radius = if s > 0.0 {
-                            (3.0 * s + 0.5).floor() as i32
-                        } else {
-                            0
-                        };
-                        data[c] = radius as f32;
-                        let kernel: Vec<f64> = (-radius..=radius)
-                            .map(|x| {
-                                if radius == 0 {
-                                    1.0
-                                } else {
-                                    (-(x * x) as f64 / (2.0 * s * s)).exp()
-                                }
-                            })
-                            .collect();
-                        let sum: f64 = kernel.iter().sum();
-                        data.extend(kernel.iter().map(|x| (x / sum) as f32));
-                    }
-                    add(jobs, 3, 0, [0.0; 4], &data, src, mid);
-                    add(jobs, 2, 0, [0.0; 4], &data, mid, src);
-                }
-                if uses_iir(&sigmas) {
-                    grain_iir::append_pass(jobs, backend, width, height, sigmas, 1, src, mid);
-                    grain_iir::append_pass(jobs, backend, width, height, sigmas, 0, mid, src);
-                }
-            };
-        // Copy exact post-DIR density before generating one grain realization.
-        let baseline = g.output_sampling.map(|_| {
-            let buffer = alloc();
-            add(&mut jobs, 7, 0, [0.; 4], &[0.], a, &buffer);
-            buffer
-        });
-        let cloud = blur_plan.dye.is_some();
-        let micro = g.micro_sigma > 0.05;
-        let tmp = if cloud || blur_plan.micro.is_some() {
-            Some(alloc())
-        } else {
-            None
+        let accumulator = plan.dye.as_ref().map(|_| alloc(0));
+        let scratch = (plan.dye.is_some() || plan.micro.is_some()).then(|| alloc(1));
+        let baseline = g.output_sampling.map(|_| alloc(2));
+        let plane = |id| match id {
+            Plane::Density => a,
+            Plane::Noise => b,
+            Plane::Scratch => scratch.as_ref().unwrap(),
+            Plane::Accumulator => accumulator.as_ref().unwrap(),
+            Plane::Baseline => baseline.as_ref().unwrap(),
         };
-        let values = [0.0, 0.0, 0.0, gp.monochrome as u32 as f32];
-        if let Some(dye_sigmas) = blur_plan.dye {
-            let acc = alloc();
-            for (sl, &sigmas) in dye_sigmas.iter().enumerate() {
-                add(&mut jobs, 1, sl as u32, values, &g.packed, a, b);
-                blur(&mut jobs, sigmas, b, tmp.as_ref().unwrap());
-                add(&mut jobs, 5, 0, [0.0; 4], &[0.0], &acc, b);
+        let dispatch = GrainDispatch {
+            backend,
+            gp,
+            size: [width, height],
+            reference,
+            coordinates,
+        };
+        let mut jobs = Vec::new();
+        for step in steps(gp) {
+            match step {
+                Step::Pixel {
+                    op,
+                    layer,
+                    values,
+                    constants,
+                    a,
+                    b,
+                    ..
+                } => {
+                    jobs.push(dispatch.job(op, layer, values, constants, plane(a), plane(b)));
+                }
+                Step::Blur { sigmas, image, mid } => {
+                    let (src, mid) = (plane(image), plane(mid));
+                    if let Some(data) = fir_data(sigmas) {
+                        // SciPy-compatible reflect FIR: vertical then horizontal.
+                        jobs.push(dispatch.job(3, 0, [0.; 4], &data, src, mid));
+                        jobs.push(dispatch.job(2, 0, [0.; 4], &data, mid, src));
+                    }
+                    if uses_iir(&sigmas) {
+                        grain_iir::append_pass(
+                            &mut jobs, backend, width, height, sigmas, 1, src, mid,
+                        );
+                        grain_iir::append_pass(
+                            &mut jobs, backend, width, height, sigmas, 0, mid, src,
+                        );
+                    }
+                }
             }
-            add(&mut jobs, 7, 0, [0.0; 4], &[0.0], &acc, a);
-            accumulator = Some(acc);
-        } else {
-            add(&mut jobs, 0, 0, values, &g.packed, a, b);
-        }
-        if micro {
-            let sigma = ((1.0 + (g.micro_sigma as f64).powi(2)).ln()).sqrt();
-            add(
-                &mut jobs,
-                4,
-                0,
-                [-0.5 * (sigma * sigma) as f32, sigma as f32, 0.0, 0.0],
-                &[0.0],
-                a,
-                b,
-            );
-            if let Some(sigmas) = blur_plan.micro {
-                blur(&mut jobs, sigmas, b, tmp.as_ref().unwrap());
-            }
-        }
-        add(
-            &mut jobs,
-            6,
-            0,
-            [
-                gp.density_min[0],
-                gp.density_min[1],
-                gp.density_min[2],
-                micro as u32 as f32,
-            ],
-            &[0.0],
-            a,
-            b,
-        );
-        blur(&mut jobs, blur_plan.grain, a, b);
-        if let Some(original) = &baseline {
-            add(&mut jobs, 8, 0, [0.; 4], &[0.], original, a);
         }
         Self {
             jobs,
             accumulator,
+            _scratch: scratch,
             _baseline: baseline,
         }
     }
+
     pub(super) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
-        // Cached state is reused across photos; creation-time zeroing alone
-        // would retain the previous image's dye-cloud sum on the next render.
         if let Some(accumulator) = &self.accumulator {
             encoder.clear_buffer(accumulator, 0, None);
         }
-        for (job, groups) in &self.jobs {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("multilayer_grain"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&job.pipeline.pipeline);
-            pass.set_bind_group(0, &job.bg, &[]);
-            pass.dispatch_workgroups(groups.0, groups.1, 1);
+        for job in &self.jobs {
+            encode_job(encoder, job);
         }
+    }
+}
+
+struct TiledGrain<'a> {
+    backend: &'a WgpuBackend,
+    gp: &'a crate::GrainGpuParams,
+    canvas: [u32; 2],
+    reference: GrainReference,
+    options: FilmRenderOptions<'a>,
+    workspace: tiled::TileWorkspace,
+}
+
+impl TiledGrain<'_> {
+    fn block(
+        &self,
+        rect: tiled::Rect,
+        data: &[f32],
+        encode: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, &wgpu::Buffer) -> bool,
+    ) -> Result<Vec<f32>, OutputError> {
+        self.options.check_cancelled()?;
+        let backend = self.backend;
+        let a = self.workspace.plane(&backend.device, "grain_tile_a", rect);
+        let b = self.workspace.plane(&backend.device, "grain_tile_b", rect);
+        backend
+            .queue
+            .write_buffer(&a, 0, bytemuck::cast_slice(data));
+        let mut encoder = backend.device.create_command_encoder(&Default::default());
+        let output_a = encode(&mut encoder, &a, &b);
+        backend.read_tile_buffer(
+            encoder,
+            if output_a { &a } else { &b },
+            &self.workspace,
+            self.options,
+        )
+    }
+
+    fn point_step(
+        &self,
+        step: Step<'_>,
+        images: &mut [Option<Vec<f32>>; 5],
+        side: u32,
+    ) -> Result<(), OutputError> {
+        let Step::Pixel {
+            op,
+            layer,
+            values,
+            constants,
+            a,
+            b,
+            output_a,
+        } = step
+        else {
+            unreachable!()
+        };
+        let width = self.canvas[0];
+        let [a, b] = [a as usize, b as usize];
+        let channels = self.canvas[0] as usize * self.canvas[1] as usize * 3;
+        let output = if output_a { a } else { b };
+        images[output].get_or_insert_with(|| vec![0.0; channels]);
+        for rect in tiled::tiles(self.canvas, side) {
+            let left = images[a]
+                .as_ref()
+                .map_or_else(|| vec![0.0; rect.samples()], |data| rect.read(data, width));
+            let coordinates = tiled::coordinates(&self.backend.device, rect, width);
+            let dispatch = GrainDispatch {
+                backend: self.backend,
+                gp: self.gp,
+                size: rect.size,
+                reference: self.reference,
+                coordinates: Some(&coordinates),
+            };
+            let result = self.block(rect, &left, |encoder, first, second| {
+                if let Some(right) = &images[b] {
+                    let data = rect.read(right, width);
+                    self.backend
+                        .queue
+                        .write_buffer(second, 0, bytemuck::cast_slice(&data));
+                }
+                encode_job(
+                    encoder,
+                    &dispatch.job(op, layer, values, constants, first, second),
+                );
+                output_a
+            })?;
+            rect.write(images[output].as_mut().unwrap(), width, &result);
+        }
+        Ok(())
+    }
+
+    fn blur(&self, image: &mut Vec<f32>, sigmas: [f32; 3]) -> Result<(), OutputError> {
+        if let Some(data) = fir_data(sigmas) {
+            let halo = sigmas.into_iter().map(narrow_radius).max().unwrap();
+            let deps = tiled::Dependencies { halo };
+            let side = self.backend.tile_side(self.canvas, &deps, false)?;
+            let width = self.canvas[0];
+            let mut filtered = vec![0.0; image.len()];
+            for core in tiled::tiles(self.canvas, side) {
+                let eval = core.expand(self.canvas, halo);
+                let dispatch = GrainDispatch {
+                    backend: self.backend,
+                    gp: self.gp,
+                    size: eval.size,
+                    reference: self.reference,
+                    coordinates: None,
+                };
+                let input = eval.read(image, width);
+                let values = self.block(eval, &input, |encoder, a, b| {
+                    encode_job(encoder, &dispatch.job(3, 0, [0.; 4], &data, a, b));
+                    encode_job(encoder, &dispatch.job(2, 0, [0.; 4], &data, b, a));
+                    true
+                })?;
+                let region = core.relative_to(eval);
+                let local = tiled::Rect {
+                    origin: [region.crop[0], region.crop[1]],
+                    size: core.size,
+                };
+                core.write(&mut filtered, width, &local.read(&values, eval.size[0]));
+            }
+            *image = filtered;
+        }
+        if uses_iir(&sigmas) {
+            self.iir_axis(image, sigmas, 1)?;
+            self.iir_axis(image, sigmas, 0)?;
+        }
+        Ok(())
+    }
+
+    fn iir_axis(
+        &self,
+        image: &mut [f32],
+        sigmas: [f32; 3],
+        axis: usize,
+    ) -> Result<(), OutputError> {
+        // Horizontal dispatch owns complete rows. Vertical dispatch owns
+        // complete columns. The unchanged SPIR-V sees the physical endpoints
+        // and its usual high/low recurrence on both passes.
+        let limits = self.backend.device.limits();
+        let line_length = self.canvas[1 - axis];
+        let target_pixels =
+            u64::from(self.backend.tiled_export.max_core_side.clamp(1, 1024)).pow(2);
+        let mut lines = (target_pixels / u64::from(line_length))
+            .max(1)
+            .min(u64::from(self.canvas[axis])) as u32;
+        let mut strip = self.canvas;
+        strip[axis] = lines;
+        while !tiled::plane_fits(strip, &limits, false) {
+            if lines == 1 {
+                return Err(OutputError::DeviceLimitExceeded);
+            }
+            lines /= 2;
+            strip[axis] = lines;
+        }
+        for start in (0..self.canvas[axis]).step_by(lines as usize) {
+            let mut rect = tiled::Rect {
+                origin: [0, 0],
+                size: self.canvas,
+            };
+            rect.origin[axis] = start;
+            rect.size[axis] = lines.min(self.canvas[axis] - start);
+            let samples = rect.read(image, self.canvas[0]);
+            let values = self.block(rect, &samples, |encoder, a, b| {
+                let mut jobs = Vec::new();
+                grain_iir::append_pass(
+                    &mut jobs,
+                    self.backend,
+                    rect.size[0],
+                    rect.size[1],
+                    sigmas,
+                    axis as u32,
+                    a,
+                    b,
+                );
+                encode_job(encoder, &jobs[0]);
+                false
+            })?;
+            rect.write(image, self.canvas[0], &values);
+        }
+        Ok(())
+    }
+}
+
+impl WgpuBackend {
+    pub(super) fn tiled_wide_grain(
+        &self,
+        gp: &crate::GrainGpuParams,
+        canvas: [u32; 2],
+        reference: GrainReference,
+        density: Vec<f32>,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<Vec<f32>, OutputError> {
+        let grain = TiledGrain {
+            backend: self,
+            gp,
+            canvas,
+            reference,
+            options,
+            workspace: tiled::TileWorkspace::default(),
+        };
+        let mut images = [Some(density), None, None, None, None];
+        let side = self.tile_side(canvas, &tiled::Dependencies { halo: 0 }, false)?;
+        for step in steps(gp) {
+            match step {
+                Step::Pixel { .. } => grain.point_step(step, &mut images, side)?,
+                Step::Blur { sigmas, image, .. } => {
+                    grain.blur(images[image as usize].as_mut().unwrap(), sigmas)?
+                }
+            }
+        }
+        Ok(images[Plane::Density as usize].take().unwrap())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_line_strips_preserve_every_wide_iir_output_bit() {
+        let Some(mut backend) = WgpuBackend::new() else {
+            assert!(std::env::var_os("EMULORA_REQUIRE_GPU").is_none());
+            return;
+        };
+        backend.configure_tiled_export(TiledExportConfig {
+            max_core_side: 53,
+            ..Default::default()
+        });
+        let canvas = [513, 127];
+        let full = tiled::Rect {
+            origin: [0, 0],
+            size: canvas,
+        };
+        let workspace = tiled::TileWorkspace::default();
+        let a = workspace.plane(&backend.device, "iir_reference_input", full);
+        let b = workspace.plane(&backend.device, "iir_reference_intermediate", full);
+        let input: Vec<f32> = (0..full.samples())
+            .map(|i| ((i * 307) % 997) as f32 / 648.0 + if i / 3 % 513 >= 239 { 0.7 } else { 0.0 })
+            .collect();
+        backend
+            .queue
+            .write_buffer(&a, 0, bytemuck::cast_slice(&input));
+        let sigmas = [64.0, 3.0, 0.0];
+        let mut jobs = Vec::new();
+        grain_iir::append_pass(&mut jobs, &backend, canvas[0], canvas[1], sigmas, 1, &a, &b);
+        grain_iir::append_pass(&mut jobs, &backend, canvas[0], canvas[1], sigmas, 0, &b, &a);
+        let mut encoder = backend.device.create_command_encoder(&Default::default());
+        for job in &jobs {
+            encode_job(&mut encoder, job);
+        }
+        let options = FilmRenderOptions::default();
+        let expected = backend
+            .read_tile_buffer(encoder, &a, &workspace, options)
+            .unwrap();
+
+        let grain = TiledGrain {
+            backend: &backend,
+            gp: &parameters(),
+            canvas,
+            options,
+            reference: GrainReference::default(),
+            workspace: tiled::TileWorkspace::default(),
+        };
+        let mut actual = input;
+        grain.iir_axis(&mut actual, sigmas, 1).unwrap();
+        grain.iir_axis(&mut actual, sigmas, 0).unwrap();
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+
     fn render(backend: &WgpuBackend, gp: &crate::GrainGpuParams) -> Vec<f32> {
         render_size(backend, gp, [256, 256])
     }
@@ -326,6 +734,8 @@ mod tests {
             &b,
             backend,
             backend.grain_reference.unwrap_or_default(),
+            None,
+            None,
         );
         let mut first: Option<Vec<f32>> = None;
         for _ in 0..2 {

@@ -18,6 +18,17 @@ mod layered_grain;
 mod work_image_tests;
 
 #[cfg(feature = "wgpu-backend")]
+#[path = "tiled.rs"]
+mod tiled;
+#[cfg(feature = "wgpu-backend")]
+#[path = "tiled_shaders.rs"]
+mod tiled_shaders;
+#[cfg(feature = "wgpu-backend")]
+pub use tiled::TiledExportConfig;
+#[cfg(feature = "wgpu-backend")]
+use tiled::{Tile, TileStage};
+
+#[cfg(feature = "wgpu-backend")]
 use std::borrow::Cow;
 
 #[cfg(feature = "wgpu-backend")]
@@ -195,6 +206,7 @@ pub struct WgpuBackend {
     queue: wgpu::Queue,
     submission_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     grain_reference: Option<GrainReference>,
+    tiled_export: TiledExportConfig,
     work_images: std::sync::Mutex<WorkImageCache>,
     negative_cache: std::sync::Mutex<NegativeCache<wgpu::Buffer>>,
     /// Cache compiled compute pipelines keyed by shader source pointer.
@@ -335,6 +347,7 @@ impl WgpuBackend {
             queue,
             submission_lock,
             grain_reference: None,
+            tiled_export: TiledExportConfig::default(),
             work_images: std::sync::Mutex::new(WorkImageCache::default()),
             negative_cache: std::sync::Mutex::new(NegativeCache::default()),
             pipeline_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1093,10 +1106,13 @@ impl WgpuBackend {
         use emulora_math::precision::TransferFunction;
         use wgpu::util::DeviceExt;
         options.check_cancelled()?;
-        let (p, layers) = match input {
-            FilmInput::Single(params) => (params, None),
-            FilmInput::Multiple(params, layers) => (params, Some(layers)),
+        let (p, layers, tile) = match input {
+            FilmInput::Single(params) => (params, None, None),
+            FilmInput::Multiple(params, layers) => (params, Some(layers), None),
+            FilmInput::Tiled(params, tile) => (params, None, Some(tile)),
         };
+        let stage = tile.map_or(TileStage::Output, |t| t.stage);
+        let density_input = tile.is_some_and(|t| t.density_input);
         let options = if layers.is_some() {
             FilmRenderOptions {
                 source: None,
@@ -1121,10 +1137,9 @@ impl WgpuBackend {
         } else {
             TransferFunction::Linear
         };
-        let [width, height] = p
-            .border_135
-            .as_ref()
-            .map_or([p.image.width, p.image.height], |border| border.canvas);
+        let canvas = tiled::canvas(p);
+        let [width, height] = tile.map_or(canvas, |t| t.eval.size);
+        let tile_coordinates = tile.map(|t| tiled::coordinates(&self.device, t.eval, canvas[0]));
         if let Some(region) = region {
             region.validate(width, height)?;
         }
@@ -1150,11 +1165,15 @@ impl WgpuBackend {
         let scan_normalization = p.scan_normalization;
         let scan_xyz_to_rgb = p.scan_xyz_to_rgb;
 
-        let input_channels = crate::output::validate_rgb_image(image)?;
-        let channels = if p.border_135.is_some() {
+        let channels = if tile.is_some() {
             output_channel_count(width, height)?
         } else {
-            input_channels
+            let input_channels = crate::output::validate_rgb_image(image)?;
+            if p.border_135.is_some() {
+                output_channel_count(width, height)?
+            } else {
+                input_channels
+            }
         };
         let limits = self.device.limits();
         if channels as u64 * 4 > limits.max_buffer_size
@@ -1202,7 +1221,10 @@ impl WgpuBackend {
         };
 
         // Ping-pong image buffers (each holds H*W*3 f32 values).
-        let make_img_buf = |label: &str| {
+        let make_img_buf = |label: &'static str| {
+            if let Some(tile) = tile {
+                return tile.workspace.plane(&self.device, label, tile.eval);
+            }
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: img_bytes as u64,
@@ -1232,6 +1254,9 @@ impl WgpuBackend {
         // MAPPABLE_PRIMARY_BUFFERS we create buf_a already mapped (MAP_WRITE)
         // and memcpy the input straight into its (shared) memory — no staging.
         let input_f32 = (negative_hit.is_none() && !combined && !dark).then(|| {
+            if let Some(tile) = tile {
+                return Cow::Borrowed(tile.data);
+            }
             scalars_to_f32(
                 &single_layer
                     .map_or(image, |layer| layer.exposure.image)
@@ -1246,7 +1271,7 @@ impl WgpuBackend {
                     .write_buffer(&buf, 0, bytemuck::cast_slice(input));
             }
             buf
-        } else if mappable {
+        } else if tile.is_none() && mappable {
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("img_a"),
                 size: img_bytes as u64,
@@ -1277,7 +1302,9 @@ impl WgpuBackend {
         // buf_b holds the final RGB. With MAPPABLE_PRIMARY_BUFFERS we add
         // MAP_READ so it can be mapped directly for a zero-copy readback,
         // skipping the slow Private→Shared blit on unified memory.
-        let buf_b = if let Some(pair) = work_pair.as_ref() {
+        let buf_b = if tile.is_some() {
+            make_img_buf("img_b")
+        } else if let Some(pair) = work_pair.as_ref() {
             pair.b.clone()
         } else {
             let mut usage = wgpu::BufferUsages::STORAGE
@@ -1295,13 +1322,20 @@ impl WgpuBackend {
         };
 
         // Per-request static (LUT) buffers; unused front data is skipped on a density hit.
-        let mk_storage = |label: &str, bytes: &[u8]| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: bytes,
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
+        let mk_storage = |label: &'static str, bytes: &[u8]| {
+            let create = || {
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(label),
+                        contents: bytes,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    })
+            };
+            if let Some(tile) = tile {
+                tile.workspace.constant(label, create)
+            } else {
+                create()
+            }
         };
         let mk_uniform = |label: &str, bytes: &[u8]| {
             self.device
@@ -1311,10 +1345,21 @@ impl WgpuBackend {
                     usage: wgpu::BufferUsages::UNIFORM,
                 })
         };
-        let border_uniform = p
-            .border_135
-            .as_ref()
-            .map(|layout| mk_uniform("film_border_135", bytemuck::bytes_of(layout)));
+        let border_uniform = p.border_135.as_ref().map(|layout| {
+            let mut layout = *layout;
+            if let Some(tile) = tile {
+                layout._pad0 = tile.eval.origin;
+                layout.canvas = tile.eval.size;
+            }
+            mk_uniform("film_border_135", bytemuck::bytes_of(&layout))
+        });
+        let border_shader = |shader| {
+            if tile.is_some() {
+                tiled_shaders::border(shader)
+            } else {
+                shader
+            }
+        };
         let has_border = border_uniform.is_some();
         let print_border = has_border && !p.scan_film;
         let scan_border = has_border && p.scan_film;
@@ -1509,7 +1554,7 @@ impl WgpuBackend {
         );
         let print_pipe = self.cached_border_pipeline(
             shaders::PRINT,
-            shaders::PRINT_BORDER,
+            border_shader(shaders::PRINT_BORDER),
             &[
                 wgpu::BufferBindingType::Uniform,
                 wgpu::BufferBindingType::Storage { read_only: true },
@@ -1524,7 +1569,7 @@ impl WgpuBackend {
         );
         let scan_pipe = self.cached_border_pipeline(
             shaders::SCAN,
-            shaders::SCAN_BORDER,
+            border_shader(shaders::SCAN_BORDER),
             &[
                 wgpu::BufferBindingType::Uniform,
                 wgpu::BufferBindingType::Storage { read_only: true },
@@ -1551,7 +1596,7 @@ impl WgpuBackend {
         let film_exposure = sum.as_ref().unwrap_or(&buf_b);
         // A completed density hit bypasses the entire front pass, including
         // its CPU conversions, LUT uploads, uniforms and bind groups.
-        let filming_state = negative_hit.is_none().then(|| {
+        let filming_state = (negative_hit.is_none() && !density_input).then(|| {
             // Filming density curves — already normalized by caller.
             let film_log_exp_f32: Vec<f32> = film_log_exposure.iter().map(|&v| v as f32).collect();
             let film_curves_f32: Vec<f32> = film_density_curves_normalized
@@ -1600,7 +1645,7 @@ impl WgpuBackend {
                     let tc_lut_buf = mk_storage("tc_lut", bytemuck::cast_slice(&tc_lut_f32));
                     let pipe = self.cached_border_pipeline(
                         shaders::HANATOS,
-                        shaders::HANATOS_BORDER,
+                        border_shader(shaders::HANATOS_BORDER),
                         &[
                             wgpu::BufferBindingType::Uniform,
                             wgpu::BufferBindingType::Storage { read_only: true },
@@ -1638,7 +1683,7 @@ impl WgpuBackend {
                 crate::FrontPass::Mallett2019 { .. } => {
                     let pipe = self.cached_border_pipeline(
                         shaders::MALLETT,
-                        shaders::MALLETT_BORDER,
+                        border_shader(shaders::MALLETT_BORDER),
                         &[
                             wgpu::BufferBindingType::Uniform,
                             wgpu::BufferBindingType::Storage { read_only: true },
@@ -1681,7 +1726,7 @@ impl WgpuBackend {
                     .is_some_and(|b| b.leak_shape[2] > 0. || b.imprint_shape[2] > 0.);
                 let pipe = self.cached_border_pipeline(
                     shaders::LOG_RAW,
-                    shaders::LATENT_LOG_RAW,
+                    border_shader(shaders::LATENT_LOG_RAW),
                     &[
                         wgpu::BufferBindingType::Uniform,
                         wgpu::BufferBindingType::Storage { read_only: false },
@@ -1825,10 +1870,18 @@ impl WgpuBackend {
                     read,
                 ],
             );
-            let gate = p
+            let mut gate = p
                 .border_135
                 .as_ref()
-                .map_or([0, 0, width, height], |b| b.content);
+                .map_or([0, 0, canvas[0], canvas[1]], |b| b.content);
+            if let Some(t) = tile {
+                for axis in 0..2 {
+                    let start = gate[axis].saturating_sub(t.eval.origin[axis]);
+                    let end = (gate[axis] + gate[axis + 2]).saturating_sub(t.eval.origin[axis]);
+                    gate[axis] = start;
+                    gate[axis + 2] = end - start;
+                }
+            }
             let f4 = |v: [f32; 3]| [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), 0];
             let constants = [
                 [width, height, u32::from(p.gamut.is_none()), 0],
@@ -1940,54 +1993,64 @@ impl WgpuBackend {
         // buffers `buf_a` / `buf_b` are reused as blur input/mid; the new
         // `buf_c` and `buf_d` hold the scatter outputs and the halation
         // accumulator. None of this is touched when `p.halation` is `None`.
-        let halation_state = p
-            .halation
-            .as_ref()
-            .filter(|_| negative_hit.is_none())
-            .map(|hp| build_halation_state(&self.device, hp, width, height, &buf_a, &buf_b, self));
+        let develop =
+            filming_state.is_some() && !matches!(stage, TileStage::Peak | TileStage::CameraGrid);
+        let halation_state = p.halation.as_ref().filter(|_| develop).map(|hp| {
+            build_halation_state(&self.device, hp, width, height, &buf_a, &buf_b, self, tile)
+        });
 
         // ── Highlight boost state ────────────────────────────────────────
         // Runs on raw film exposure immediately after the front pass.
         let highlight_state = p
             .highlight_boost
             .as_ref()
-            .filter(|_| negative_hit.is_none())
-            .map(|hp| build_highlight_boost_state(&self.device, hp, n_pixels, &buf_b, self));
+            .filter(|_| filming_state.is_some())
+            .map(|hp| {
+                build_highlight_boost_state(
+                    &self.device,
+                    hp,
+                    n_pixels,
+                    &buf_b,
+                    self,
+                    tile.and_then(|t| t.peak),
+                )
+            });
 
         // ── Camera diffusion filter state ────────────────────────────────
         // Applied on the raw film exposure (buf_b) right after hanatos and
         // before halation, matching the CPU filming order. Owns its own
         // downsampled scratch buffers.
+        let camera_field = tile.and_then(|t| t.camera_field.zip(Some(t)));
         let diffusion_state = p
             .diffusion
             .as_ref()
-            .filter(|_| negative_hit.is_none())
-            .map(|plan| build_diffusion_state(&self.device, plan, width, height, &buf_b, self));
-
-        let camera_lens_blur_state = p
-            .camera_lens_blur_px
-            .filter(|_| negative_hit.is_none())
-            .and_then(|sigma| {
-                (sigma > 0.0).then(|| {
-                    build_simple_blur_state(
-                        &self.device,
-                        sigma,
-                        width,
-                        height,
-                        &buf_b,
-                        &buf_a,
-                        "camera_lens",
-                        self,
-                    )
-                })
+            .filter(|_| develop && camera_field.is_none())
+            .map(|plan| {
+                build_diffusion_state(&self.device, plan, width, height, &buf_b, self, tile)
             });
+
+        let camera_lens_blur_state = p.camera_lens_blur_px.filter(|_| develop).and_then(|sigma| {
+            (sigma > 0.0).then(|| {
+                build_simple_blur_state(
+                    &self.device,
+                    sigma,
+                    width,
+                    height,
+                    &buf_b,
+                    &buf_a,
+                    "camera_lens",
+                    self,
+                    tile,
+                )
+            })
+        });
 
         // A host can opt into the retained cooperative boundaries. Ordinary
         // renders keep one command buffer, with no intermediate queue waits.
         options.check_cancelled()?;
         let cooperative = options.submission_policy == FilmSubmissionPolicy::CooperativeStages
             && options.cancellation.is_some();
-        let detailed = cooperative && n_pixels > 2048 * 2048;
+        let detailed = cooperative && tile.is_none() && n_pixels > 2048 * 2048;
         let mut stage_wait_ms = 0.0;
         let checkpoint = |encoder: &mut wgpu::CommandEncoder| -> Result<f32, OutputError> {
             options.check_cancelled()?;
@@ -2020,20 +2083,65 @@ impl WgpuBackend {
         };
 
         // 1. Front pass (hanatos or mallett): buf_a (rgb in) → buf_b (raw)
-        if let Some(snapshot) = negative_hit.as_ref() {
+        if density_input {
+            // The request-private buffer already contains exact grained density.
+        } else if let Some(snapshot) = negative_hit.as_ref() {
             // Published snapshots are immutable and separate from every work
             // pair. Downstream printing is free to overwrite this private copy.
             encoder.copy_buffer_to_buffer(snapshot, 0, &buf_a, 0, img_bytes as u64);
         } else {
             let (front, _tc_lut, bg_log10, bg_density_film) =
                 filming_state.as_ref().expect("uncached filming state");
+            if stage == TileStage::Peak {
+                dispatch(&mut encoder, &front.pipeline.pipeline, &front.bg, n_pixels);
+                let state = highlight_state.as_ref().expect("tiled highlight reduction");
+                state.encode_reductions(&mut encoder);
+                return self.finish_tiled_stage(
+                    encoder,
+                    options,
+                    FilmOutput {
+                        buffer: state.final_max(),
+                        width: 1,
+                        height: 1,
+                        cctf_encoding: false,
+                    },
+                    (consume, finish),
+                );
+            }
+            if stage == TileStage::CameraGrid {
+                dispatch(&mut encoder, &front.pipeline.pipeline, &front.bg, n_pixels);
+                if let Some(hs) = highlight_state.as_ref() {
+                    hs.encode_passes(&mut encoder);
+                }
+                let factor = p.diffusion.as_ref().unwrap().d;
+                let (grid, [width, height]) = self.encode_diffusion_grid(
+                    &mut encoder,
+                    &buf_b,
+                    tile.unwrap(),
+                    region.unwrap(),
+                    factor,
+                );
+                return self.finish_tiled_stage(
+                    encoder,
+                    options,
+                    FilmOutput {
+                        buffer: &grid,
+                        width,
+                        height,
+                        cctf_encoding: false,
+                    },
+                    (consume, finish),
+                );
+            }
             let encode_linear_exposure = |encoder: &mut wgpu::CommandEncoder, wait_ms: &mut f32| {
                 dispatch(encoder, &front.pipeline.pipeline, &front.bg, n_pixels);
                 // Camera/film optics stay on linear raw, in the original order.
                 if let Some(hs) = highlight_state.as_ref() {
                     hs.encode_passes(encoder);
                 }
-                if let Some(ds) = diffusion_state.as_ref() {
+                if let Some((field, tile)) = camera_field {
+                    field.encode(self, encoder, tile, &buf_b, "camera_diffusion_field");
+                } else if let Some(ds) = diffusion_state.as_ref() {
                     ds.encode_passes(encoder);
                 }
                 let wg_xy = (width.div_ceil(16), height.div_ceil(16));
@@ -2109,7 +2217,16 @@ impl WgpuBackend {
                 .as_ref()
                 .filter(|_| negative_hit.is_none())
                 .map(|dp| {
-                    build_dir_state(&self.device, dp, width, height, &buf_a, film_exposure, self)
+                    build_dir_state(
+                        &self.device,
+                        dp,
+                        width,
+                        height,
+                        &buf_a,
+                        film_exposure,
+                        self,
+                        tile,
+                    )
                 });
             // 2. Convert the combined film exposure in place to log10.
             let (log10_pipe, log10_bg, _keepalive) = bg_log10;
@@ -2142,6 +2259,32 @@ impl WgpuBackend {
                 stage_wait_ms += checkpoint(&mut encoder)?;
                 options.check_cancelled()?;
             }
+            if stage == TileStage::Density {
+                let cropped = region
+                    .map(|r| {
+                        self.encode_display_region_in_workspace(
+                            &mut encoder,
+                            &buf_a,
+                            width,
+                            height,
+                            r,
+                            tile.map(|t| t.workspace),
+                        )
+                    })
+                    .transpose()?;
+                let (width, height) = region.map_or((width, height), |r| (r.width, r.height));
+                return self.finish_tiled_stage(
+                    encoder,
+                    options,
+                    FilmOutput {
+                        buffer: cropped.as_ref().unwrap_or(&buf_a),
+                        width,
+                        height,
+                        cctf_encoding: false,
+                    },
+                    (consume, finish),
+                );
+            }
             // ── Grain state ──────────────────────────────────────────────────
             // Applied in place on buf_a (density_cmy) after DIR couplers,
             // before print_spectral. Optionally followed by a Gaussian
@@ -2161,6 +2304,8 @@ impl WgpuBackend {
                         &buf_b,
                         self,
                         grain_reference.unwrap_or_default(),
+                        tile_coordinates.as_ref(),
+                        tile,
                     )
                 });
             // 3c. Grain (in-place on buf_a, optional post-blur via buf_b mid).
@@ -2176,7 +2321,7 @@ impl WgpuBackend {
             // has completed the snapshot's copy.
             encoder.copy_buffer_to_buffer(&buf_a, 0, snapshot, 0, img_bytes as u64);
         }
-        if cooperative && negative_hit.is_none() {
+        if cooperative && tile.is_none() && negative_hit.is_none() {
             // Detailed rendering already completed density above. Without
             // grain or a snapshot copy, the encoder contains no new work.
             if !detailed || p.grain.is_some() || negative_snapshot.is_some() {
@@ -2207,7 +2352,10 @@ impl WgpuBackend {
         let unsharp_state = p
             .unsharp
             .as_ref()
-            .map(|up| build_unsharp_state(&self.device, up, width, height, &buf_a, &buf_b, self));
+            .filter(|_| stage == TileStage::Output)
+            .map(|up| {
+                build_unsharp_state(&self.device, up, width, height, &buf_a, &buf_b, self, tile)
+            });
 
         // ── Output gamut compression state ───────────────────────────────
         // Single per-pixel dispatch in place on buf_b, after glare and
@@ -2227,30 +2375,51 @@ impl WgpuBackend {
         let glare_state = p
             .glare
             .as_ref()
-            .map(|gp| build_glare_state(&self.device, gp, width, height, &buf_a, &buf_b, self));
-
-        let scanner_lens_blur_state = p.scanner_lens_blur_px.and_then(|sigma| {
-            (sigma > 0.0).then(|| {
-                build_simple_blur_state(
+            .filter(|_| stage == TileStage::Output)
+            .map(|gp| {
+                build_glare_state(
                     &self.device,
-                    sigma,
+                    gp,
                     width,
                     height,
-                    &buf_b,
                     &buf_a,
-                    "scanner_lens",
+                    &buf_b,
                     self,
+                    tile,
+                    tile_coordinates.as_ref(),
                 )
-            })
-        });
+            });
+
+        let scanner_lens_blur_state = p
+            .scanner_lens_blur_px
+            .filter(|_| stage == TileStage::Output)
+            .and_then(|sigma| {
+                (sigma > 0.0).then(|| {
+                    build_simple_blur_state(
+                        &self.device,
+                        sigma,
+                        width,
+                        height,
+                        &buf_b,
+                        &buf_a,
+                        "scanner_lens",
+                        self,
+                        tile,
+                    )
+                })
+            });
 
         let enlarger_log_to_linear_state = p.enlarger_diffusion.as_ref().map(|_| {
             build_log_to_linear_state(&self.device, n_pixels, print_exposure_scale, &buf_b, self)
         });
+        let enlarger_field = tile.and_then(|t| t.enlarger_field.zip(Some(t)));
         let enlarger_diffusion_state = p
             .enlarger_diffusion
             .as_ref()
-            .map(|plan| build_diffusion_state(&self.device, plan, width, height, &buf_b, self));
+            .filter(|_| stage == TileStage::Output && enlarger_field.is_none())
+            .map(|plan| {
+                build_diffusion_state(&self.device, plan, width, height, &buf_b, self, tile)
+            });
         let enlarger_linear_to_log_state = p
             .enlarger_diffusion
             .as_ref()
@@ -2263,13 +2432,37 @@ impl WgpuBackend {
         if !p.scan_film {
             // 4. Print spectral: buf_a → buf_b (log_raw_print)
             dispatch(&mut encoder, &print_pipe.pipeline, &bg_print, n_pixels);
-            if let (Some(l2l), Some(ds), Some(l2g)) = (
+            if let (Some(l2l), Some(l2g)) = (
                 enlarger_log_to_linear_state.as_ref(),
-                enlarger_diffusion_state.as_ref(),
                 enlarger_linear_to_log_state.as_ref(),
             ) {
                 l2l.encode_passes(&mut encoder, n_pixels);
-                ds.encode_passes(&mut encoder);
+                if stage == TileStage::EnlargerGrid {
+                    let factor = p.enlarger_diffusion.as_ref().unwrap().d;
+                    let (grid, [width, height]) = self.encode_diffusion_grid(
+                        &mut encoder,
+                        &buf_b,
+                        tile.unwrap(),
+                        region.unwrap(),
+                        factor,
+                    );
+                    return self.finish_tiled_stage(
+                        encoder,
+                        options,
+                        FilmOutput {
+                            buffer: &grid,
+                            width,
+                            height,
+                            cctf_encoding: false,
+                        },
+                        (consume, finish),
+                    );
+                }
+                if let Some((field, tile)) = enlarger_field {
+                    field.encode(self, &mut encoder, tile, &buf_b, "enlarger_diffusion_field");
+                } else if let Some(ds) = enlarger_diffusion_state.as_ref() {
+                    ds.encode_passes(&mut encoder);
+                }
                 l2g.encode_passes(&mut encoder, n_pixels);
             }
             // 5. Density curve (print, raw curves): buf_b → buf_a (density_print)
@@ -2321,7 +2514,16 @@ impl WgpuBackend {
         // Region extraction is strictly downstream of the complete physical
         // result. Consumers record copies/compute on this same encoder.
         let region_output = region
-            .map(|region| self.encode_display_region(&mut encoder, &buf_b, width, height, region))
+            .map(|region| {
+                self.encode_display_region_in_workspace(
+                    &mut encoder,
+                    &buf_b,
+                    width,
+                    height,
+                    region,
+                    tile.map(|t| t.workspace),
+                )
+            })
             .transpose()?;
         let (width, height) = region.map_or((width, height), |r| (r.width, r.height));
         options.check_cancelled()?;
@@ -2914,6 +3116,10 @@ struct DispatchJob {
 }
 
 #[cfg(feature = "wgpu-backend")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicit buffers and per-call tile workspace."
+)]
 fn build_halation_state(
     device: &wgpu::Device,
     hp: &crate::HalationGpuParams,
@@ -2922,12 +3128,16 @@ fn build_halation_state(
     buf_a: &wgpu::Buffer,
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
+    tile: Option<&Tile<'_>>,
 ) -> HalationState {
     use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
 
-    let mk_buf = |label: &str| {
+    let mk_buf = |label: &str, slot| {
+        if let Some(tile) = tile {
+            return tile.scratch(device, slot);
+        }
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: img_bytes,
@@ -2937,8 +3147,8 @@ fn build_halation_state(
             mapped_at_creation: false,
         })
     };
-    let buf_c = mk_buf("halation_c"); // scatter core / blur output
-    let buf_d = mk_buf("halation_d"); // scatter tail / accumulator
+    let buf_c = mk_buf("halation_c", 0); // scatter core / blur output
+    let buf_d = mk_buf("halation_d", 1); // scatter tail / accumulator
 
     let blur_layout = &[
         wgpu::BufferBindingType::Uniform,
@@ -3422,20 +3632,44 @@ struct GridJob {
 /// outlive the encoder. CPU equivalent: `apply_diffusion_filter_blur`.
 #[cfg(feature = "wgpu-backend")]
 struct DiffusionState {
-    small_w: u32,
-    small_h: u32,
-    n_small: u32,
-    // Reduced-resolution working buffers; only the accumulator needs clearing.
-    _small_in: wgpu::Buffer,
-    _small_mid: wgpu::Buffer,
-    _small_out: wgpu::Buffer,
-    small_acc: wgpu::Buffer,
-    blur_pipe_h: CachedPipelineRef,
-    blur_pipe_v: CachedPipelineRef,
+    blur: DiffusionBlurState,
     downsample: GridJob,
-    blur_jobs: Vec<BlurJob>,
-    accumulate: Vec<DispatchJob>,
     upsample: GridJob,
+}
+
+#[cfg(feature = "wgpu-backend")]
+const DIFFUSION_GRID_LAYOUT: &[wgpu::BufferBindingType] = &[
+    wgpu::BufferBindingType::Uniform,
+    wgpu::BufferBindingType::Storage { read_only: true },
+    wgpu::BufferBindingType::Storage { read_only: false },
+];
+
+#[cfg(feature = "wgpu-backend")]
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct DownParams {
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    factor: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[cfg(feature = "wgpu-backend")]
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct UpParams {
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    inv_factor: f32,
+    direct: f32,
+    scatter: f32,
+    _p2: u32,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -3446,61 +3680,56 @@ fn build_diffusion_state(
     height: u32,
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
+    tile: Option<&Tile<'_>>,
 ) -> DiffusionState {
+    let small = tile.map_or([plan.small_w, plan.small_h], |_| {
+        [width.div_ceil(plan.d), height.div_ceil(plan.d)]
+    });
+    let blur = build_diffusion_blur(device, plan, small, backend, tile.map(|t| t.workspace));
+    let downsample = build_diffusion_downsample(
+        backend,
+        [width, height],
+        small,
+        plan.d,
+        buf_b,
+        &blur.small_in,
+        [0, 0],
+    );
+    let upsample = build_diffusion_upsample(
+        backend,
+        [width, height],
+        small,
+        plan,
+        &blur.small_acc,
+        buf_b,
+        None,
+    );
+    DiffusionState {
+        blur,
+        downsample,
+        upsample,
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn build_diffusion_downsample(
+    backend: &WgpuBackend,
+    [width, height]: [u32; 2],
+    [small_w, small_h]: [u32; 2],
+    factor: u32,
+    buf_b: &wgpu::Buffer,
+    small_in: &wgpu::Buffer,
+    origin: [u32; 2],
+) -> GridJob {
     use wgpu::util::DeviceExt;
-    let small_w = plan.small_w;
-    let small_h = plan.small_h;
-    let n_small = (small_w as usize) * (small_h as usize);
-    let small_bytes = (n_small * 3 * 4) as u64;
-
-    let mk = |label: &str, bytes: u64| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
-    };
-    let small_in = mk("diff_small_in", small_bytes);
-    let small_mid = mk("diff_small_mid", small_bytes);
-    let small_out = mk("diff_small_out", small_bytes);
-    let small_acc = mk("diff_small_acc", small_bytes);
-
-    // ── Downsample buf_b → small_in ───────────────────────────────────
-    let grid_layout = &[
-        wgpu::BufferBindingType::Uniform,
-        wgpu::BufferBindingType::Storage { read_only: true },
-        wgpu::BufferBindingType::Storage { read_only: false },
-    ];
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct DownParams {
-        in_w: u32,
-        in_h: u32,
-        out_w: u32,
-        out_h: u32,
-        factor: u32,
-        _p0: u32,
-        _p1: u32,
-        _p2: u32,
-    }
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct UpParams {
-        in_w: u32,
-        in_h: u32,
-        out_w: u32,
-        out_h: u32,
-        inv_factor: f32,
-        direct: f32,
-        scatter: f32,
-        _p2: u32,
-    }
+    let device = &backend.device;
     let down_pipe = backend.cached_pipeline(
-        include_str!("../../emulora-shaders/wgsl/downsample_area.wgsl"),
-        grid_layout,
+        if origin == [0, 0] {
+            include_str!("../../emulora-shaders/wgsl/downsample_area.wgsl")
+        } else {
+            tiled_shaders::diffusion_downsample()
+        },
+        DIFFUSION_GRID_LAYOUT,
     );
     let down_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("diff_down_params"),
@@ -3509,9 +3738,9 @@ fn build_diffusion_state(
             in_h: height,
             out_w: small_w,
             out_h: small_h,
-            factor: plan.d,
-            _p0: 0,
-            _p1: 0,
+            factor,
+            _p0: origin[0],
+            _p1: origin[1],
             _p2: 0,
         }),
         usage: wgpu::BufferUsages::UNIFORM,
@@ -3534,12 +3763,140 @@ fn build_diffusion_state(
             },
         ],
     });
-    let downsample = GridJob {
+    GridJob {
         pipeline: down_pipe,
         bg: down_bg,
         out_w: small_w,
         out_h: small_h,
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicit input and output grid sizes, origins and GPU buffers."
+)]
+fn build_diffusion_upsample(
+    backend: &WgpuBackend,
+    [width, height]: [u32; 2],
+    [small_w, small_h]: [u32; 2],
+    plan: &crate::DiffusionGpuPlan,
+    small_acc: &wgpu::Buffer,
+    buf_b: &wgpu::Buffer,
+    origins: Option<([u32; 2], [u32; 2])>,
+) -> GridJob {
+    use wgpu::util::DeviceExt;
+    let device = &backend.device;
+    let up_pipe = backend.cached_pipeline(
+        if origins.is_some() {
+            tiled_shaders::diffusion_upsample()
+        } else {
+            include_str!("../../emulora-shaders/wgsl/diffusion_upsample_mix.wgsl")
+        },
+        DIFFUSION_GRID_LAYOUT,
+    );
+    let up_values = UpParams {
+        in_w: small_w,
+        in_h: small_h,
+        out_w: width,
+        out_h: height,
+        inv_factor: 1.0 / plan.d as f32,
+        direct: 1.0 - plan.p_s,
+        scatter: plan.p_s,
+        _p2: 0,
     };
+    let tile_values;
+    let contents = if let Some(([x, y], [low_x, low_y])) = origins {
+        tile_values = [
+            bytemuck::bytes_of(&up_values),
+            bytemuck::cast_slice(&[x, y, low_x, low_y, plan.small_w, plan.small_h, 0, 0]),
+        ]
+        .concat();
+        &tile_values
+    } else {
+        bytemuck::bytes_of(&up_values)
+    };
+    let up_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("diff_up_params"),
+        contents,
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let up_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("diff_up_bg"),
+        layout: &up_pipe.layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: up_params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: small_acc.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: buf_b.as_entire_binding(),
+            },
+        ],
+    });
+    GridJob {
+        pipeline: up_pipe,
+        bg: up_bg,
+        out_w: width,
+        out_h: height,
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+struct DiffusionBlurState {
+    small_w: u32,
+    small_h: u32,
+    n_small: u32,
+    small_in: wgpu::Buffer,
+    _small_mid: wgpu::Buffer,
+    _small_out: wgpu::Buffer,
+    small_acc: wgpu::Buffer,
+    blur_pipe_h: CachedPipelineRef,
+    blur_pipe_v: CachedPipelineRef,
+    blur_jobs: Vec<BlurJob>,
+    accumulate: Vec<DispatchJob>,
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn build_diffusion_blur(
+    device: &wgpu::Device,
+    plan: &crate::DiffusionGpuPlan,
+    [small_w, small_h]: [u32; 2],
+    backend: &WgpuBackend,
+    workspace: Option<&tiled::TileWorkspace>,
+) -> DiffusionBlurState {
+    use wgpu::util::DeviceExt;
+    let n_small = (small_w as usize) * (small_h as usize);
+    let small_bytes = (n_small * 3 * 4) as u64;
+    let mk = |label: &'static str, bytes: u64| {
+        if let Some(ws) = workspace {
+            return ws.plane(
+                device,
+                label,
+                tiled::Rect {
+                    origin: [0, 0],
+                    size: [small_w, small_h],
+                },
+            );
+        }
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    };
+    let small_in = mk("diff_small_in", small_bytes);
+    let small_mid = mk("diff_small_mid", small_bytes);
+    let small_out = mk("diff_small_out", small_bytes);
+    let small_acc = mk("diff_small_acc", small_bytes);
 
     // ── Per-component blurs (small_in → small_out via small_mid) ──────
     let blur_layout = &[
@@ -3700,80 +4057,46 @@ fn build_diffusion_state(
         });
     }
 
-    // Each invocation reads only its own direct pixel and mixes scatter in place.
-    let up_pipe = backend.cached_pipeline(
-        include_str!("../../emulora-shaders/wgsl/diffusion_upsample_mix.wgsl"),
-        grid_layout,
-    );
-    let up_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("diff_up_params"),
-        contents: bytemuck::bytes_of(&UpParams {
-            in_w: small_w,
-            in_h: small_h,
-            out_w: width,
-            out_h: height,
-            inv_factor: 1.0 / plan.d as f32,
-            direct: 1.0 - plan.p_s,
-            scatter: plan.p_s,
-            _p2: 0,
-        }),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let up_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("diff_up_bg"),
-        layout: &up_pipe.layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: up_params.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: small_acc.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: buf_b.as_entire_binding(),
-            },
-        ],
-    });
-    let upsample = GridJob {
-        pipeline: up_pipe,
-        bg: up_bg,
-        out_w: width,
-        out_h: height,
-    };
-
-    DiffusionState {
+    DiffusionBlurState {
         small_w,
         small_h,
         n_small: n_small as u32,
-        _small_in: small_in,
+        small_in,
         _small_mid: small_mid,
         _small_out: small_out,
         small_acc,
         blur_pipe_h,
         blur_pipe_v,
-        downsample,
         blur_jobs,
         accumulate,
-        upsample,
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl GridJob {
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("diff_grid"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline.pipeline);
+        pass.set_bind_group(0, &self.bg, &[]);
+        pass.dispatch_workgroups(self.out_w.div_ceil(16), self.out_h.div_ceil(16), 1);
     }
 }
 
 #[cfg(feature = "wgpu-backend")]
 impl DiffusionState {
-    /// Encode diffusion onto the full-resolution buffer bound at construction.
     fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder) {
-        let grid = |g: &GridJob, enc: &mut wgpu::CommandEncoder| {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("diff_grid"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&g.pipeline.pipeline);
-            pass.set_bind_group(0, &g.bg, &[]);
-            pass.dispatch_workgroups(g.out_w.div_ceil(16), g.out_h.div_ceil(16), 1);
-        };
+        self.downsample.encode(encoder);
+        self.blur.encode(encoder);
+        self.upsample.encode(encoder);
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl DiffusionBlurState {
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
         let blur_small = |job: &BlurJob, enc: &mut wgpu::CommandEncoder| {
             let wg = (self.small_w.div_ceil(16), self.small_h.div_ceil(16));
             {
@@ -3805,14 +4128,11 @@ impl DiffusionState {
             pass.dispatch_workgroups(n.div_ceil(1024), 1, 1);
         };
 
-        // Zero the accumulator (add_scaled_per_channel has no clear).
         encoder.clear_buffer(&self.small_acc, 0, None);
-        grid(&self.downsample, encoder);
         for (b, a) in self.blur_jobs.iter().zip(self.accumulate.iter()) {
             blur_small(b, encoder);
             linear(a, self.n_small, encoder);
         }
-        grid(&self.upsample, encoder);
     }
 }
 
@@ -3839,15 +4159,21 @@ fn build_simple_blur_state(
     mid: &wgpu::Buffer,
     label: &str,
     backend: &WgpuBackend,
+    tile: Option<&Tile<'_>>,
 ) -> SimpleBlurState {
     use wgpu::util::DeviceExt;
     let n_bytes = (width as u64) * (height as u64) * 3 * 4;
-    let dst = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(&format!("{label}_blur_dst")),
-        size: n_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
+    let dst = tile.map_or_else(
+        || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("{label}_blur_dst")),
+                size: n_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        },
+        |t| t.scratch(device, 0),
+    );
 
     let blur_layout = &[
         wgpu::BufferBindingType::Uniform,
@@ -3990,7 +4316,7 @@ impl SimpleBlurState {
 
 #[cfg(feature = "wgpu-backend")]
 struct HighlightBoostState {
-    _buffers: Vec<wgpu::Buffer>,
+    buffers: Vec<wgpu::Buffer>,
     reductions: Vec<(DispatchJob, u32)>,
     boost: DispatchJob,
     n_values: u32,
@@ -4003,6 +4329,7 @@ fn build_highlight_boost_state(
     n_pixels: u32,
     img: &wgpu::Buffer,
     backend: &WgpuBackend,
+    peak: Option<f32>,
 ) -> HighlightBoostState {
     use wgpu::util::DeviceExt;
     let n_values = n_pixels * 3;
@@ -4015,6 +4342,10 @@ fn build_highlight_boost_state(
             break;
         }
         values = blocks;
+    }
+
+    if peak.is_some() {
+        counts.clear();
     }
 
     let reduce_pipe = backend.cached_pipeline(
@@ -4034,14 +4365,19 @@ fn build_highlight_boost_state(
         ],
     );
 
-    let buffers: Vec<wgpu::Buffer> = counts
+    let mut buffers: Vec<wgpu::Buffer> = counts
         .iter()
         .enumerate()
         .map(|(i, &c)| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("highlight_reduce_{i}")),
                 size: (c as u64) * 4,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE
+                    | if i + 1 == counts.len() {
+                        wgpu::BufferUsages::COPY_SRC
+                    } else {
+                        wgpu::BufferUsages::empty()
+                    },
                 mapped_at_creation: false,
             })
         })
@@ -4113,6 +4449,15 @@ fn build_highlight_boost_state(
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });
+    if let Some(peak) = peak {
+        buffers.push(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("global_highlight_maximum"),
+                contents: bytemuck::bytes_of(&peak),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+        );
+    }
     let final_max = buffers.last().expect("highlight reduction has output");
     let boost_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("highlight_boost_bg"),
@@ -4134,7 +4479,7 @@ fn build_highlight_boost_state(
     });
 
     HighlightBoostState {
-        _buffers: buffers,
+        buffers,
         reductions,
         boost: DispatchJob {
             _params_buf: boost_params,
@@ -4147,7 +4492,11 @@ fn build_highlight_boost_state(
 
 #[cfg(feature = "wgpu-backend")]
 impl HighlightBoostState {
-    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn final_max(&self) -> &wgpu::Buffer {
+        self.buffers.last().unwrap()
+    }
+
+    fn encode_reductions(&self, encoder: &mut wgpu::CommandEncoder) {
         for (job, blocks) in &self.reductions {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("highlight_reduce"),
@@ -4157,6 +4506,10 @@ impl HighlightBoostState {
             pass.set_bind_group(0, &job.bg, &[]);
             pass.dispatch_workgroups(*blocks, 1, 1);
         }
+    }
+
+    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.encode_reductions(encoder);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("highlight_boost"),
             timestamp_writes: None,
@@ -4374,6 +4727,10 @@ struct DirState {
 }
 
 #[cfg(feature = "wgpu-backend")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicit buffers and per-call tile workspace."
+)]
 fn build_dir_state(
     device: &wgpu::Device,
     dp: &crate::DirCouplersGpuParams<'_>,
@@ -4382,12 +4739,16 @@ fn build_dir_state(
     buf_a: &wgpu::Buffer,
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
+    tile: Option<&Tile<'_>>,
 ) -> DirState {
     use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
 
-    let mk_buf = |label: &str| {
+    let mk_buf = |label: &str, slot| {
+        if let Some(tile) = tile {
+            return tile.scratch(device, slot);
+        }
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: img_bytes,
@@ -4403,9 +4764,9 @@ fn build_dir_state(
     // as aliasing). buf_gaussian holds the first blur's output.
     // buf_mix holds the weighted lerp result that ultimately gets
     // subtracted from log_raw.
-    let buf_correction = mk_buf("dir_correction");
-    let buf_gaussian = mk_buf("dir_gaussian");
-    let buf_mix = mk_buf("dir_mix");
+    let buf_correction = mk_buf("dir_correction", 0);
+    let buf_gaussian = mk_buf("dir_gaussian", 1);
+    let buf_mix = mk_buf("dir_mix", 2);
 
     // ── 1. dir_matmul ─────────────────────────────────────────────────
     let matmul_pipe = backend.cached_pipeline(
@@ -4909,6 +5270,10 @@ struct UnsharpState {
 }
 
 #[cfg(feature = "wgpu-backend")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicit buffers and per-call tile workspace."
+)]
 fn build_unsharp_state(
     device: &wgpu::Device,
     up: &crate::UnsharpGpuParams,
@@ -4917,6 +5282,7 @@ fn build_unsharp_state(
     buf_a: &wgpu::Buffer,
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
+    tile: Option<&Tile<'_>>,
 ) -> UnsharpState {
     use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
@@ -4924,14 +5290,19 @@ fn build_unsharp_state(
 
     // Output buffer for the combine pass. Cleared each render — fine,
     // it's only used between the combine dispatch and the copy_buffer.
-    let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("unsharp_out"),
-        size: img_bytes,
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
+    let out_buf = tile.map_or_else(
+        || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unsharp_out"),
+                size: img_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        },
+        |t| t.scratch(device, 0),
+    );
 
     // ── Blur (buf_b → buf_a (mid) → out_buf as the blurred destination
     // tmp). We re-use out_buf for two purposes: it first holds the
@@ -5193,6 +5564,10 @@ struct GlareState {
 }
 
 #[cfg(feature = "wgpu-backend")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicit buffers and per-call tile workspace."
+)]
 fn build_glare_state(
     device: &wgpu::Device,
     gp: &crate::GlareGpuParams,
@@ -5201,27 +5576,39 @@ fn build_glare_state(
     buf_a: &wgpu::Buffer,
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
+    tile: Option<&Tile<'_>>,
+    coordinates: Option<&wgpu::Buffer>,
 ) -> GlareState {
     use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
 
-    let scratch = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("glare_scratch"),
-        size: img_bytes,
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
+    let scratch = tile.map_or_else(
+        || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("glare_scratch"),
+                size: img_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        },
+        |t| t.scratch(device, 0),
+    );
 
     // ── Noise generation ──────────────────────────────────────────────
     let gen_pipe = backend.cached_pipeline(
-        include_str!("../../emulora-shaders/wgsl/glare_gen.wgsl"),
+        if coordinates.is_some() {
+            tiled_shaders::random(tiled_shaders::GLARE)
+        } else {
+            tiled_shaders::GLARE
+        },
         &[
             wgpu::BufferBindingType::Uniform,
             wgpu::BufferBindingType::Storage { read_only: false },
-        ],
+            wgpu::BufferBindingType::Uniform,
+        ][..2 + usize::from(coordinates.is_some())],
     );
     #[repr(C)]
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -5253,7 +5640,8 @@ fn build_glare_state(
                 binding: 1,
                 resource: scratch.as_entire_binding(),
             },
-        ],
+            border_135_shaders::uniform_entry(coordinates, &gen_params, 2),
+        ][..2 + usize::from(coordinates.is_some())],
     });
     let gen_dispatch = DispatchJob {
         _params_buf: gen_params,
@@ -5647,24 +6035,37 @@ fn build_grain_state(
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
     reference: GrainReference,
+    coordinates: Option<&wgpu::Buffer>,
+    tile: Option<&Tile<'_>>,
 ) -> GrainState {
     use wgpu::util::DeviceExt;
     if gp.layers.is_some() {
         return GrainState::Layered(layered_grain::LayeredGrainState::new(
-            device, gp, width, height, buf_a, buf_b, backend, reference,
+            device,
+            gp,
+            width,
+            height,
+            buf_a,
+            buf_b,
+            backend,
+            reference,
+            coordinates,
+            tile,
         ));
     }
     let n_pixels = (width as usize) * (height as usize);
 
     let grain_pipe = backend.cached_pipeline(
-        concat!(
-            include_str!("../../emulora-shaders/wgsl/grain_reference.wgsl"),
-            include_str!("../../emulora-shaders/wgsl/grain.wgsl")
-        ),
+        if coordinates.is_some() {
+            tiled_shaders::random(tiled_shaders::SIMPLE_GRAIN)
+        } else {
+            tiled_shaders::SIMPLE_GRAIN
+        },
         &[
             wgpu::BufferBindingType::Uniform,
             wgpu::BufferBindingType::Storage { read_only: false },
-        ],
+            wgpu::BufferBindingType::Uniform,
+        ][..2 + usize::from(coordinates.is_some())],
     );
     #[repr(C)]
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -5717,7 +6118,8 @@ fn build_grain_state(
                 binding: 1,
                 resource: buf_a.as_entire_binding(),
             },
-        ],
+            border_135_shaders::uniform_entry(coordinates, &params_buf, 2),
+        ][..2 + usize::from(coordinates.is_some())],
     });
     let grain_dispatch = DispatchJob {
         _params_buf: params_buf,

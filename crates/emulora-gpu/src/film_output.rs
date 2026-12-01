@@ -1,5 +1,6 @@
 //! Consumers of the completed physical-chain image. The physical passes live
 //! in one implementation; these methods only choose the final transfer route.
+use super::tiled::TileWorkspace;
 use super::*;
 use crate::OutputRequestError;
 use emulora_math::colorspace::RgbColorSpace;
@@ -103,7 +104,9 @@ impl WgpuBackend {
     }
 
     /// Exact f32 -> RGB16 quantization on the GPU. Only packed
-    /// 16-bit samples cross the readback boundary, including after a region.
+    /// 16-bit samples cross the output readback boundary. Full-canvas exports
+    /// automatically tile above the configured plane limit or device limits.
+    /// Display crops and reductions continue to use the resident output path.
     pub fn run_film_chain_rgb16(
         &self,
         p: &crate::FilmChainParams<'_>,
@@ -113,7 +116,8 @@ impl WgpuBackend {
         self.read_film_rgb16(p, RgbColorSpace::Srgb, options, region)
     }
 
-    /// Render and pack RGB16 for the explicitly supplied output space.
+    /// Render and pack RGB16 for the explicitly supplied output space, with
+    /// the same full-canvas tile selection as the sRGB entry point.
     pub fn run_film_chain_rgb16_in_color_space(
         &self,
         p: &crate::FilmChainParams<'_>,
@@ -132,18 +136,44 @@ impl WgpuBackend {
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
     ) -> Result<Rgb16Image, OutputError> {
+        if region.is_none() && tiled::should_tile(p, &self.device.limits(), self.tiled_export) {
+            return self.tiled_rgb16(p, space, options);
+        }
+        self.read_rgb16_input(FilmInput::Single(p), space, options, region)
+    }
+
+    pub(super) fn read_rgb16_input(
+        &self,
+        input: FilmInput<'_, '_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+    ) -> Result<Rgb16Image, OutputError> {
+        let workspace = match input {
+            FilmInput::Tiled(_, t) => Some(t.workspace),
+            _ => None,
+        };
+        let (resident_region, core) = if workspace.is_some() {
+            (None, region)
+        } else {
+            (region, None)
+        };
         self.with_film_output_impl(
-            FilmInput::Single(p),
+            input,
             space,
             options,
-            region,
+            resident_region,
             |_, encoder, output| {
-                let channels = output_channel_count(output.width, output.height)?;
-                let packed = self.encode_rgb16(encoder, output.buffer, channels)?;
+                let (width, height) =
+                    core.map_or((output.width, output.height), |r| (r.width, r.height));
+                let channels = output_channel_count(width, height)?;
+                let crop = core.map(|core| [output.width, core.crop[0], core.crop[1], width]);
+                let packed =
+                    self.encode_rgb16(encoder, output.buffer, channels, crop, workspace)?;
                 Ok((
-                    self.stage_output_readback(encoder, &packed),
-                    output.width,
-                    output.height,
+                    self.stage_output_readback_in_workspace(encoder, &packed, workspace),
+                    width,
+                    height,
                     channels,
                 ))
             },
@@ -215,22 +245,116 @@ impl WgpuBackend {
         Ok(self.with_film_output_impl(FilmInput::Single(p), space, options, region, consume, Ok)?)
     }
 
+    pub(super) fn read_tile_f32(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        tile: &Tile<'_>,
+        region: Option<DisplayRegion>,
+    ) -> Result<Vec<f32>, OutputError> {
+        self.with_film_output_impl(
+            FilmInput::Tiled(p, tile),
+            space,
+            options,
+            region,
+            |_, encoder, output| {
+                Ok(self.stage_output_readback_in_workspace(
+                    encoder,
+                    output.buffer,
+                    Some(tile.workspace),
+                ))
+            },
+            |readback| {
+                self.read_completed_output(&readback, |bytes| bytemuck::cast_slice(bytes).to_vec())
+            },
+        )
+    }
+
+    pub(super) fn finish_tiled_stage<Encoded, R>(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        options: FilmRenderOptions<'_>,
+        output: FilmOutput<'_>,
+        callbacks: (
+            impl FnOnce(
+                &wgpu::Device,
+                &mut wgpu::CommandEncoder,
+                FilmOutput<'_>,
+            ) -> Result<Encoded, OutputError>,
+            impl FnOnce(Encoded) -> Result<R, OutputError>,
+        ),
+    ) -> Result<R, OutputError> {
+        options.check_cancelled()?;
+        let encoded = callbacks.0(&self.device, &mut encoder, output)?;
+        self.submit_tile(encoder, options)?;
+        let result = callbacks.1(encoded)?;
+        options.check_cancelled()?;
+        Ok(result)
+    }
+
+    pub(super) fn submit_tile(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<(), OutputError> {
+        let submitted = self.submit_with_options([encoder.finish()], options)?;
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submitted),
+                timeout: None,
+            })
+            .map_err(|_| OutputError::GpuFailure)?;
+        Ok(())
+    }
+
+    pub(super) fn read_tile_buffer(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        workspace: &TileWorkspace,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<Vec<f32>, OutputError> {
+        let readback =
+            self.stage_output_readback_in_workspace(&mut encoder, source, Some(workspace));
+        self.submit_tile(encoder, options)?;
+        let data =
+            self.read_completed_output(&readback, |bytes| bytemuck::cast_slice(bytes).to_vec())?;
+        options.check_cancelled()?;
+        Ok(data)
+    }
+
     fn stage_output_readback(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Buffer,
+    ) -> OutputReadback {
+        self.stage_output_readback_in_workspace(encoder, source, None)
+    }
+
+    fn stage_output_readback_in_workspace(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        workspace: Option<&TileWorkspace>,
     ) -> OutputReadback {
         // Keep the existing integrated-GPU direct-map route. Those work planes
         // are never pooled and stay owned through map completion and unmap.
         let buffer = if source.usage().contains(wgpu::BufferUsages::MAP_READ) {
             source.clone()
         } else {
-            let target = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("film_output_readback"),
-                size: source.size(),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            let usage = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ;
+            let target = workspace.map_or_else(
+                || {
+                    self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("film_output_readback"),
+                        size: source.size(),
+                        usage,
+                        mapped_at_creation: false,
+                    })
+                },
+                |ws| ws.buffer(&self.device, "film_output_readback", source.size(), usage),
+            );
             encoder.copy_buffer_to_buffer(source, 0, &target, 0, source.size());
             target
         };
@@ -268,18 +392,19 @@ impl WgpuBackend {
         Ok(result)
     }
 
-    pub(super) fn encode_display_region(
+    pub(super) fn encode_display_region_in_workspace(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Buffer,
         width: u32,
         height: u32,
         region: DisplayRegion,
+        workspace: Option<&TileWorkspace>,
     ) -> Result<wgpu::Buffer, OutputError> {
         let bytes = output_channel_count(region.width, region.height)? as u64 * 4;
         let groups = [region.width.div_ceil(16), region.height.div_ceil(16)];
         self.check_output_limits(bytes, groups)?;
-        let target = self.output_storage("film_display_region", bytes);
+        let target = self.output_storage_in_workspace("film_display_region", bytes, workspace);
         let uniform = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -303,6 +428,8 @@ impl WgpuBackend {
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Buffer,
         channels: u32,
+        crop: Option<[u32; 4]>,
+        workspace: Option<&TileWorkspace>,
     ) -> Result<wgpu::Buffer, OutputError> {
         let pairs = channels.div_ceil(2);
         let groups = pairs.div_ceil(256);
@@ -314,17 +441,29 @@ impl WgpuBackend {
         if x as u64 * y as u64 * 256 * 2 > u32::MAX as u64 {
             return Err(OutputError::ChannelCountOverflow);
         }
-        let target = self.output_storage("film_packed_rgb16", bytes);
+        let target = self.output_storage_in_workspace("film_packed_rgb16", bytes, workspace);
+        let params = [channels, x * 256, 0, 0];
+        let tiled_params;
+        let bytes = if let Some(crop) = crop {
+            tiled_params = [params, crop];
+            bytemuck::bytes_of(&tiled_params)
+        } else {
+            bytemuck::bytes_of(&params)
+        };
         let uniform = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("film_rgb16_params"),
-                contents: bytemuck::cast_slice(&[channels, x * 256, 0, 0]),
+                contents: bytes,
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         self.encode_output_kernel(
             encoder,
-            include_str!("../../emulora-shaders/wgsl/film_quantize.wgsl"),
+            if crop.is_some() {
+                tiled_shaders::quantize_core()
+            } else {
+                include_str!("../../emulora-shaders/wgsl/film_quantize.wgsl")
+            },
             source,
             &target,
             &uniform,
@@ -346,7 +485,17 @@ impl WgpuBackend {
         Ok(())
     }
 
-    fn output_storage(&self, label: &str, bytes: u64) -> wgpu::Buffer {
+    #[cfg(test)]
+    fn output_storage(&self, label: &'static str, bytes: u64) -> wgpu::Buffer {
+        self.output_storage_in_workspace(label, bytes, None)
+    }
+
+    fn output_storage_in_workspace(
+        &self,
+        label: &'static str,
+        bytes: u64,
+        workspace: Option<&TileWorkspace>,
+    ) -> wgpu::Buffer {
         let mut usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
         // Match the backend's existing primary-buffer mapping policy. Devices
         // without this optional feature retain their ordinary staging path.
@@ -356,6 +505,9 @@ impl WgpuBackend {
             .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
         {
             usage |= wgpu::BufferUsages::MAP_READ;
+        }
+        if let Some(ws) = workspace {
+            return ws.buffer(&self.device, label, bytes, usage);
         }
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),

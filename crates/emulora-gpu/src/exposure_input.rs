@@ -4,8 +4,10 @@ use super::{CachedPipelineRef, DispatchJob, WgpuBackend, scalars_to_f32};
 use crate::{FilmChainParams, PreparedExposureLayer};
 use emulora_math::image::ImageBuf;
 
+#[derive(Clone, Copy)]
 pub(super) enum FilmInput<'p, 'a> {
     Single(&'p FilmChainParams<'a>),
+    Tiled(&'p FilmChainParams<'a>, &'p super::Tile<'p>),
     Multiple(&'p FilmChainParams<'a>, &'p [PreparedExposureLayer<'a>]),
 }
 
