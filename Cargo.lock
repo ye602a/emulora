@@ -1083,6 +1083,127 @@ dependencies = [
 ]
 
 [[package]]
+name = "emulora-cli"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "emulora-core",
+ "emulora-gpu",
+ "emulora-math",
+ "emulora-photo-input",
+ "image",
+ "rayon",
+ "serde_json",
+ "tempfile",
+ "tiff",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "emulora-core"
+version = "0.3.0"
+dependencies = [
+ "blas-src",
+ "cblas",
+ "emulora-gpu",
+ "emulora-math",
+ "emulora-model",
+ "image",
+ "libm",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "emulora-gpu"
+version = "0.3.0"
+dependencies = [
+ "accelerate-src",
+ "blas-src",
+ "bytemuck",
+ "cblas",
+ "emulora-math",
+ "openblas-src",
+ "pollster 0.4.0",
+ "rayon",
+ "thiserror 2.0.18",
+ "tracing",
+ "tracing-subscriber",
+ "wgpu",
+]
+
+[[package]]
+name = "emulora-gui"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "core-graphics 0.24.0",
+ "eframe",
+ "egui",
+ "emulora-core",
+ "emulora-gpu",
+ "emulora-math",
+ "emulora-photo-input",
+ "foreign-types",
+ "image",
+ "objc2 0.5.2",
+ "raw-window-handle",
+ "rayon",
+ "rfd",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "winit",
+]
+
+[[package]]
+name = "emulora-math"
+version = "0.3.0"
+dependencies = [
+ "half",
+ "libm",
+ "rand",
+ "rand_distr",
+ "rand_mt",
+ "rayon",
+ "rustfft",
+]
+
+[[package]]
+name = "emulora-model"
+version = "0.3.0"
+dependencies = [
+ "emulora-gpu",
+ "emulora-math",
+ "rand",
+ "rand_distr",
+ "rand_mt",
+ "rayon",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "emulora-photo-input"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "emulora-math",
+ "image",
+ "moxcms",
+ "png",
+ "rawler",
+ "rayon",
+ "tiff",
+]
+
+[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3774,127 +3895,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "emulora-cli"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "image",
- "rayon",
- "serde_json",
- "emulora-core",
- "emulora-gpu",
- "emulora-math",
- "emulora-photo-input",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "tiff",
-]
-
-[[package]]
-name = "emulora-core"
-version = "0.2.0"
-dependencies = [
- "blas-src",
- "cblas",
- "image",
- "libm",
- "rayon",
- "serde",
- "serde_json",
- "emulora-gpu",
- "emulora-math",
- "emulora-model",
- "thiserror 2.0.18",
- "tracing",
-]
-
-[[package]]
-name = "emulora-gpu"
-version = "0.2.0"
-dependencies = [
- "accelerate-src",
- "blas-src",
- "bytemuck",
- "cblas",
- "openblas-src",
- "pollster 0.4.0",
- "rayon",
- "emulora-math",
- "thiserror 2.0.18",
- "tracing",
- "tracing-subscriber",
- "wgpu",
-]
-
-[[package]]
-name = "emulora-gui"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "core-graphics 0.24.0",
- "eframe",
- "egui",
- "foreign-types",
- "image",
- "objc2 0.5.2",
- "raw-window-handle",
- "rayon",
- "rfd",
- "serde_json",
- "emulora-core",
- "emulora-gpu",
- "emulora-math",
- "emulora-photo-input",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "winit",
-]
-
-[[package]]
-name = "emulora-math"
-version = "0.2.0"
-dependencies = [
- "half",
- "libm",
- "rand",
- "rand_distr",
- "rand_mt",
- "rayon",
- "rustfft",
-]
-
-[[package]]
-name = "emulora-model"
-version = "0.2.0"
-dependencies = [
- "rand",
- "rand_distr",
- "rand_mt",
- "rayon",
- "emulora-gpu",
- "emulora-math",
- "thiserror 2.0.18",
- "tracing",
-]
-
-[[package]]
-name = "emulora-photo-input"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "image",
- "rawler",
- "rayon",
- "emulora-math",
- "moxcms",
- "png",
- "tiff",
 ]
 
 [[package]]
