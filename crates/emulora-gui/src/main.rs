@@ -18,9 +18,13 @@ use emulora_core::params::RuntimeParams;
 use emulora_core::pipeline::Pipeline;
 use emulora_core::profile;
 use emulora_gpu::ComputeBackend;
+use emulora_math::colorspace::{RgbColorSpace, XYZ_TO_SRGB_F64, mat3_mul, mat3_product_f64};
 use emulora_math::image::ImageBuf;
-use emulora_math::precision::{Scalar, from_f32, to_f32};
+use emulora_math::precision::{TransferFunction, from_f32, srgb_encode, to_f32};
+use emulora_photo_input::{PhotoColor, PhotoFormat, PhotoPixels};
 use rayon::prelude::*;
+
+mod gpu_integration;
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 const IN_FLIGHT_REPAINT: Duration = Duration::from_millis(16);
@@ -36,8 +40,6 @@ fn main() -> eframe::Result<()> {
     if let Err(err) = embedded_bundle::setup() {
         eprintln!("[emulora] embedded bundle setup failed: {err:#}");
     }
-    let backend = emulora_gpu::select_backend();
-    let backend: Arc<dyn ComputeBackend> = Arc::from(backend);
     let initial_image = std::env::args().nth(1).map(PathBuf::from);
 
     let icon =
@@ -48,47 +50,19 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1400.0, 900.0])
             .with_icon(icon),
         renderer: gui_renderer(),
-        // egui's default device descriptor hardcodes
-        // `max_texture_dimension_2d: 8192`, so uploading the preview of an
-        // image wider or taller than 8192 px (a single texture) panics.
-        // Raise the cap to the adapter's real limit (16384 on Apple
-        // Silicon Metal, higher on discrete GPUs), floored at egui's 8192
-        // so we never regress. This is eframe's OWN render device — the
-        // compute pipeline's wgpu device (WgpuBackend::new) is separate
-        // and already lifts its storage-buffer limits.
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetupCreateNew {
-                device_descriptor: Arc::new(|adapter: &eframe::wgpu::Adapter| {
-                    let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
-                        eframe::wgpu::Limits::downlevel_webgl2_defaults()
-                    } else {
-                        eframe::wgpu::Limits::default()
-                    };
-                    eframe::wgpu::DeviceDescriptor {
-                        label: Some("emulora egui wgpu device"),
-                        required_features: eframe::wgpu::Features::default(),
-                        required_limits: eframe::wgpu::Limits {
-                            max_texture_dimension_2d: adapter
-                                .limits()
-                                .max_texture_dimension_2d
-                                .max(8192),
-                            ..base_limits
-                        },
-                        memory_hints: eframe::wgpu::MemoryHints::default(),
-                        ..Default::default()
-                    }
-                }),
-                ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
-            }
-            .into(),
-            ..Default::default()
-        },
+        wgpu_options: gpu_integration::configuration(),
         ..Default::default()
     };
+    if options.renderer == eframe::Renderer::Wgpu {
+        return gpu_integration::run(options, initial_image);
+    }
     eframe::run_native(
         "Emulora",
         options,
-        Box::new(|_| Ok(Box::new(App::new(backend, initial_image)))),
+        Box::new(|_| {
+            let backend = Arc::from(emulora_gpu::select_backend());
+            Ok(Box::new(App::new(backend, initial_image)))
+        }),
     )
 }
 
@@ -165,18 +139,8 @@ mod embedded_bundle {
 
 fn gui_renderer() -> eframe::Renderer {
     match std::env::var("EMULORA_GUI_RENDERER") {
-        Ok(v) if v.eq_ignore_ascii_case("wgpu") => eframe::Renderer::Wgpu,
         Ok(v) if v.eq_ignore_ascii_case("glow") => eframe::Renderer::Glow,
-        _ => {
-            if cfg!(target_os = "macos") {
-                // Metal-backed CAMetalLayer lets us tag the colorspace as sRGB.
-                eframe::Renderer::Wgpu
-            } else {
-                // Keep the UI compositor away from wgpu/D3D12 by default on
-                // Windows/Linux; Film compute runs separately.
-                eframe::Renderer::Glow
-            }
-        }
+        _ => eframe::Renderer::Wgpu,
     }
 }
 
@@ -197,6 +161,7 @@ struct ProfileEntry {
 
 struct App {
     backend: Arc<dyn ComputeBackend>,
+    backend_notice: Option<&'static str>,
     data_dir: PathBuf,
     /// Profiles where `info.support == "film"`.
     films: Vec<ProfileEntry>,
@@ -213,9 +178,8 @@ struct App {
     params: RuntimeParams,
     image_path: Option<PathBuf>,
     image: Option<Arc<ImageBuf>>,
-    /// Last rendered pipeline output (post sRGB encode + clip). Retained
-    /// so the Save button can write it without re-running the pipeline.
-    output_image: Option<ImageBuf>,
+    /// Last rendered output with its encoding, independent of pending edits.
+    output_image: Option<(ImageBuf, PhotoColor)>,
     output_tex: Option<egui::TextureHandle>,
     pipeline_cache: Option<((String, String), Pipeline)>,
     last_render_ms: f32,
@@ -271,6 +235,7 @@ struct RenderJob {
 
 struct RenderResult {
     output: ImageBuf,
+    color: PhotoColor,
     preview: PreviewTextureData,
     input_clone_ms: f32,
     scale_ms: f32,
@@ -327,6 +292,7 @@ impl App {
 
         let mut app = Self {
             backend,
+            backend_notice: None,
             data_dir,
             films,
             papers,
@@ -370,12 +336,12 @@ impl App {
         let t = Instant::now();
         match emulora_photo_input::load_photo(path) {
             Ok(photo) => {
-                self.params.io.input_color_space = match photo.primaries {
-                    emulora_photo_input::InputPrimaries::Srgb => "sRGB".into(),
-                    emulora_photo_input::InputPrimaries::FromRecipe => {
-                        emulora_core::params::IoParams::default().input_color_space
-                    }
-                };
+                self.params.io.input_color_space = photo
+                    .primaries
+                    .color_space()
+                    .unwrap_or(RgbColorSpace::ProPhotoRgb)
+                    .name()
+                    .into();
                 self.params.io.input_cctf_decoding = false;
                 let img = photo.pixels;
                 self.status = format!(
@@ -455,6 +421,9 @@ impl App {
                 }
             };
         let backend = self.backend.clone();
+        let preview_max_side = ctx
+            .input(|input| input.max_texture_side)
+            .min(PREVIEW_TEXTURE_MAX_DIM);
         let (tx, rx) = mpsc::channel();
         let ctx_for_worker = ctx.clone();
         let handle = std::thread::Builder::new()
@@ -467,38 +436,28 @@ impl App {
                     let t_total = Instant::now();
                     let t_scale = Instant::now();
                     let scaled_image =
-                        if working_factor <= 0.0 || (working_factor - 1.0).abs() < 1e-6 {
-                            None
-                        } else {
-                            Some(rescale_preview_input_fast(image.clone(), working_factor))
-                        };
+                        emulora_core::pipeline::resize_working_image(&image, working_factor);
                     let scale_ms = t_scale.elapsed().as_secs_f32() * 1000.0;
                     let t = Instant::now();
-                    let output = match scaled_image {
-                        Some(image) => pipeline.try_process(image, backend.as_ref()),
-                        None if pipeline.params.io.scan_film && pipeline.film.is_positive() => {
-                            pipeline.try_process((*image).clone(), backend.as_ref())
-                        }
-                        None => match pipeline
-                            .process_resident_with_options(
-                                image.as_ref(),
-                                backend.as_ref(),
-                                Default::default(),
-                            )
-                            .map_err(|e| e.to_string())?
-                        {
-                            Some(output) => Ok(output),
-                            None => pipeline.try_process((*image).clone(), backend.as_ref()),
-                        },
-                    }
-                    .map_err(|e| e.to_string())?;
+                    let output = pipeline
+                        .try_process_borrowed(
+                            scaled_image.as_ref().unwrap_or(&image),
+                            backend.as_ref(),
+                        )
+                        .map_err(|e| e.to_string())?;
                     let render_ms = t.elapsed().as_secs_f32() * 1000.0;
                     let t_preview = Instant::now();
-                    let preview = make_preview_texture_data(&output);
+                    let color = PhotoColor::output(
+                        &pipeline.params.io.output_color_space,
+                        pipeline.params.io.output_cctf_encoding,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let preview = make_preview_texture_data(&output, preview_max_side, color);
                     let preview_ms = t_preview.elapsed().as_secs_f32() * 1000.0;
                     let worker_total_ms = t_total.elapsed().as_secs_f32() * 1000.0;
                     Ok(RenderResult {
                         output,
+                        color,
                         preview,
                         input_clone_ms,
                         scale_ms,
@@ -635,7 +594,7 @@ impl App {
                     r.output.height,
                     r.output.pixel_count() as f64 / 1e6
                 );
-                self.output_image = Some(r.output);
+                self.output_image = Some((r.output, r.color));
             }
             Err(msg) => {
                 eprintln!("[emulora] render error: {msg}");
@@ -650,10 +609,9 @@ impl App {
 
     /// Open a save dialog and write the most recent rendered output to
     /// disk. Suggested filename is the input stem + the chosen film
-    /// stock + the chosen extension; default extension is PNG (8-bit
-    /// sRGB-encoded, matching what's on screen).
+    /// stock + the chosen extension; the default is 8-bit PNG.
     fn save_dialog(&mut self) {
-        let Some(out) = self.output_image.clone() else {
+        let Some((out, color)) = &self.output_image else {
             self.status = "Nothing to save yet — load an image first.".into();
             return;
         };
@@ -665,14 +623,14 @@ impl App {
             None => "emulora.png".into(),
         };
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Image", &["png", "tif", "tiff"])
+            .add_filter("Image", &["png", "jpg", "jpeg", "tif", "tiff"])
             .set_file_name(&default_name)
             .save_file()
         else {
             return;
         };
         let t = Instant::now();
-        match save_image(&out, &path) {
+        match save_image(out, &path, *color) {
             Ok(()) => {
                 self.status = format!(
                     "Saved {} in {:.0} ms",
@@ -1576,8 +1534,23 @@ impl App {
                          resolution. The diffusion-filter cost scales with this.",
                     )
                     .changed();
+                egui::ComboBox::new("output_color_space", "Color space")
+                    .selected_text(&io.output_color_space)
+                    .show_ui(ui, |ui| {
+                        for space in RgbColorSpace::ALL {
+                            if space != RgbColorSpace::Aces2065 {
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut io.output_color_space,
+                                        space.name().into(),
+                                        space.name(),
+                                    )
+                                    .changed();
+                            }
+                        }
+                    });
                 changed |= ui
-                    .checkbox(&mut io.output_cctf_encoding, "Output sRGB encoded")
+                    .checkbox(&mut io.output_cctf_encoding, "Encode output transfer")
                     .changed();
                 if changed {
                     self.dirty = true;
@@ -1658,6 +1631,9 @@ impl eframe::App for App {
             .resizable(false)
             .exact_size(340.0)
             .show(ui, |ui| {
+                if let Some(notice) = self.backend_notice {
+                    ui.label(notice);
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| self.controls_panel(ui, &ctx));
             });
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1909,24 +1885,6 @@ fn fps_label(ms: f32) -> &'static str {
     }
 }
 
-fn rescale_preview_input_fast(image: Arc<ImageBuf>, factor: f32) -> ImageBuf {
-    if factor <= 0.0 || (factor - 1.0).abs() < 1e-6 {
-        return (*image).clone();
-    }
-    let new_w = (((image.width as f32) * factor).round() as u32).max(1);
-    let new_h = (((image.height as f32) * factor).round() as u32).max(1);
-    if new_w == image.width && new_h == image.height {
-        return (*image).clone();
-    }
-
-    let f32buf: Vec<f32> = image.data.par_iter().map(|&v| to_f32(v)).collect();
-    let src = image::ImageBuffer::<image::Rgb<f32>, _>::from_raw(image.width, image.height, f32buf)
-        .expect("ImageBuf dims match its data length");
-    let dst = image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::CatmullRom);
-    let data: Vec<Scalar> = dst.into_raw().into_par_iter().map(from_f32).collect();
-    ImageBuf::from_data(new_w, new_h, data)
-}
-
 fn pick_default_stock(entries: &[ProfileEntry], preferred: &str) -> String {
     if entries.iter().any(|e| e.stock == preferred) {
         preferred.to_string()
@@ -1938,61 +1896,57 @@ fn pick_default_stock(entries: &[ProfileEntry], preferred: &str) -> String {
     }
 }
 
-/// Write the pipeline's RGB ImageBuf to disk. PNG is 8-bit (matches what
-/// the preview shows); TIFF is 16-bit (more headroom — recommended for
-/// further editing). The pipeline already emits sRGB-encoded values
-/// clamped to [0, 1] when `output_cctf_encoding` is on, which is the
-/// default for the GUI.
-fn save_image(out: &ImageBuf, path: &Path) -> Result<()> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("png")
-        .to_lowercase();
-    let w = out.width;
-    let h = out.height;
-    match ext.as_str() {
-        "tif" | "tiff" => {
-            // Pack into 16-bit RGB.
-            let n = (w as usize) * (h as usize) * 3;
-            let mut buf = vec![0u16; n];
-            buf.par_iter_mut()
-                .zip(out.data.par_iter())
-                .for_each(|(dst, &src)| {
-                    *dst = (to_f32(src).clamp(0.0, 1.0) * 65535.0).round() as u16;
-                });
-            let img = image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(w, h, buf)
-                .context("packing 16-bit TIFF buffer")?;
-            img.save_with_format(path, image::ImageFormat::Tiff)
-                .with_context(|| format!("writing TIFF {}", path.display()))?;
-        }
-        _ => {
-            let n = (w as usize) * (h as usize) * 3;
-            let mut buf = vec![0u8; n];
-            buf.par_iter_mut()
-                .zip(out.data.par_iter())
-                .for_each(|(dst, &src)| {
-                    *dst = (to_f32(src).clamp(0.0, 1.0) * 255.0).round() as u8;
-                });
-            let img = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(w, h, buf)
-                .context("packing 8-bit PNG buffer")?;
-            img.save_with_format(path, image::ImageFormat::Png)
-                .with_context(|| format!("writing PNG {}", path.display()))?;
-        }
+/// Save the rendered pixels with their own encoding and original quantization.
+fn save_image(out: &ImageBuf, path: &Path, color: PhotoColor) -> Result<()> {
+    let format = PhotoFormat::from_path(path)?;
+    if format == PhotoFormat::Tiff {
+        let codes: Vec<u16> = out
+            .data
+            .par_iter()
+            .map(|&v| (to_f32(v).clamp(0.0, 1.0) * 65535.0).round() as u16)
+            .collect();
+        format.write(
+            path,
+            color,
+            out.width,
+            out.height,
+            PhotoPixels::Rgb16(&codes),
+        )
+    } else {
+        let codes: Vec<u8> = out
+            .data
+            .par_iter()
+            .map(|&v| (to_f32(v).clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        format.write(
+            path,
+            color,
+            out.width,
+            out.height,
+            PhotoPixels::Rgb8(&codes),
+        )
     }
-    Ok(())
 }
 
 /// Convert the pipeline's post-sRGB-encoded RGB ImageBuf into an RGBA preview.
 /// The full output remains available for saving, but the interactive texture is
 /// capped so a large RAW does not force a full-size upload into egui every pass.
-fn make_preview_texture_data(out: &ImageBuf) -> PreviewTextureData {
+fn make_preview_texture_data(
+    out: &ImageBuf,
+    max_side: usize,
+    color: PhotoColor,
+) -> PreviewTextureData {
     let src_w = out.width as usize;
     let src_h = out.height as usize;
     let max_src_dim = src_w.max(src_h).max(1);
-    let scale_num = PREVIEW_TEXTURE_MAX_DIM.min(max_src_dim);
+    let scale_num = max_side.min(max_src_dim);
     let w = ((src_w * scale_num + max_src_dim / 2) / max_src_dim).max(1);
     let h = ((src_h * scale_num + max_src_dim / 2) / max_src_dim).max(1);
+    let to_srgb = (color.space != RgbColorSpace::Srgb).then(|| {
+        let (rgb_to_xyz, _) = color.space.d65_matrices();
+        mat3_product_f64(XYZ_TO_SRGB_F64, rgb_to_xyz).map(|row| row.map(|v| v as f32))
+    });
+    let convert = to_srgb.is_some() || color.transfer != TransferFunction::Srgb;
     let mut rgba = vec![0u8; w * h * 4];
     rgba.par_chunks_exact_mut(w * 4)
         .enumerate()
@@ -2021,14 +1975,23 @@ fn make_preview_texture_data(out: &ImageBuf) -> PreviewTextureData {
                 let p11 = (y1 * src_w + x1) * 3;
                 let dst = x * 4;
 
-                for c in 0..3 {
+                let mut sample = std::array::from_fn(|c| {
                     let v00 = to_f32(out.data[p00 + c]);
                     let v10 = to_f32(out.data[p10 + c]);
                     let v01 = to_f32(out.data[p01 + c]);
                     let v11 = to_f32(out.data[p11 + c]);
                     let top = v00 + (v10 - v00) * tx;
                     let bot = v01 + (v11 - v01) * tx;
-                    row[dst + c] = ((top + (bot - top) * ty).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    top + (bot - top) * ty
+                });
+                if convert {
+                    let linear =
+                        sample.map(|v| to_f32(color.transfer.decode(from_f32(v.clamp(0.0, 1.0)))));
+                    let linear = to_srgb.map_or(linear, |matrix| mat3_mul(&matrix, linear));
+                    sample = linear.map(|v| to_f32(srgb_encode(from_f32(v.clamp(0.0, 1.0)))));
+                }
+                for c in 0..3 {
+                    row[dst + c] = (sample[c].clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
                 row[dst + 3] = 255;
             }
@@ -2036,8 +1999,7 @@ fn make_preview_texture_data(out: &ImageBuf) -> PreviewTextureData {
     PreviewTextureData { size: [w, h], rgba }
 }
 
-/// Upload a prepared preview texture. The pipeline emits values already
-/// clamped to [0, 1] and sRGB-encoded when `output_cctf_encoding` is on.
+/// Upload the sRGB preview independently of the saved output primaries.
 fn make_texture(ctx: &egui::Context, preview: PreviewTextureData) -> egui::TextureHandle {
     let color_image = egui::ColorImage::from_rgba_unmultiplied(preview.size, &preview.rgba);
     ctx.load_texture("emulora-output", color_image, egui::TextureOptions::LINEAR)

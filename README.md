@@ -32,7 +32,7 @@ We compared prints from real photographs and gray scales with reference renders.
 | --- | --- |
 | Studied and deliberately held back | The rem-jet/back-reflection prototype produced an excessive red tail. Wavelength smoothing, reconstructed-white normalization and Langmuir DIR remain studies. Production uses the established halation, normalization and DIR paths. |
 | Awaiting measurements or permission | Multigrade half grades are unavailable. The hard-end wedge did not support a reliable 4½ step. Portra 160NC/160VC/400NC/400VC and their matching neutral print settings await explicit redistribution terms. |
-| Not developed | Embedded-ICC conversion in standalone input and a wider-gamut workflow redesign. Physical film borders require Vulkan. |
+| Output color | Standalone Display P3, Adobe RGB, ProPhoto RGB and Rec. 2020 rendering with matrix ICC input and export. Physical film borders require Vulkan. |
 
 ## Get started
 

@@ -323,11 +323,32 @@ fn apply_mallett_matrix(image: &ImageBuf, m: &[[f64; 3]; 3]) -> ImageBuf {
 ///
 /// Dispatches on the configured upsampler: the Mallett2019 per-pixel matrix
 /// (when `mallett_core` is set), the full Hanatos2025 spectral path (when a
-/// TC LUT is provided), or a simplified RGB → log10 fallback.
+/// TC LUT is provided), or a simplified RGB exposure fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn expose(
     image: &ImageBuf,
     _film: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    tc_lut: Option<&TcLut>,
+    mallett_core: Option<&[[f64; 3]; 3]>,
+    front_illuminant: &[f32],
+    bw_filming_correction: f64,
+) -> ImageBuf {
+    linear_to_log_exposure(expose_linear(
+        image,
+        params,
+        backend,
+        tc_lut,
+        mallett_core,
+        front_illuminant,
+        bw_filming_correction,
+    ))
+}
+
+/// Prepare one layer through the camera/film optics in linear exposure units.
+pub(crate) fn expose_linear(
+    image: &ImageBuf,
     params: &RuntimeParams,
     backend: &dyn ComputeBackend,
     tc_lut: Option<&TcLut>,
@@ -436,6 +457,10 @@ pub fn expose(
         raw.data.par_iter_mut().for_each(|v| *v *= f);
     }
 
+    raw
+}
+
+pub(crate) fn linear_to_log_exposure(mut raw: ImageBuf) -> ImageBuf {
     // Convert to log10 exposure. Mirror Python's
     // `np.log10(np.fmax(raw, 0.0) + 1e-10)` exactly — adding 1e-10
     // after the floor-at-zero shifts every value by a constant in

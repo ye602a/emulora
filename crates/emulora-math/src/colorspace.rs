@@ -58,9 +58,9 @@ pub const XYZ_TO_SRGB_F64: [[f64; 3]; 3] = [
     [0.0557, -0.204, 1.057],
 ];
 pub const XYZ_TO_PROPHOTO_F64: [[f64; 3]; 3] = [
-    [1.346, -0.2556, -0.0511],
-    [-0.5446, 1.5082, 0.0205],
-    [0.0, 0.0, 1.2123],
+    [1.3459433, -0.2556075, -0.0511118],
+    [-0.5445989, 1.5081673, 0.0205351],
+    [0.0, 0.0, 1.2118128],
 ];
 #[allow(
     clippy::excessive_precision,
@@ -88,6 +88,148 @@ pub const XYZ_TO_ACES_F64: [[f64; 3]; 3] = [
     [-0.4959030231, 1.3733130458, 0.0982400361],
     [0.0, 0.0, 0.9912520182],
 ];
+
+/// Display P3 (D65), W3C CSS Color 4 §10.2 and sample conversion code.
+pub const DISPLAY_P3_TO_XYZ_F64: [[f64; 3]; 3] = [
+    [0.4865709486482162, 0.265667693169093, 0.1982172852343625],
+    [0.2289745640697488, 0.6917385218365064, 0.079286914093745],
+    [0.0, 0.0451133818589026, 1.043944368900976],
+];
+pub const XYZ_TO_DISPLAY_P3_F64: [[f64; 3]; 3] = [
+    [2.493496911941425, -0.931383617919124, -0.402710784450717],
+    [-0.829488969561575, 1.762664060318346, 0.023624685841944],
+    [0.035845830243784, -0.076172389268041, 0.956884524007687],
+];
+
+/// Adobe RGB (1998), Adobe's encoding specification §4.3.5.3, with the
+/// higher-precision matrices derived from its D65 chromaticities in CSS Color 4.
+pub const ADOBE_RGB_TO_XYZ_F64: [[f64; 3]; 3] = [
+    [0.5766690429101305, 0.1855582379065463, 0.1882286462349947],
+    [0.2973449752505362, 0.627363566255466, 0.0752914584939979],
+    [0.0270313613864123, 0.0706888525358272, 0.9913375368376388],
+];
+pub const XYZ_TO_ADOBE_RGB_F64: [[f64; 3]; 3] = [
+    [2.041587903810746, -0.56500697427886, -0.34473135077833],
+    [-0.96924363628088, 1.87596750150772, 0.041555057407176],
+    [0.013444280632031, -0.118362392231018, 1.015174994391205],
+];
+
+pub const DISPLAY_P3_TO_XYZ: [[f32; 3]; 3] = matrix_f32(DISPLAY_P3_TO_XYZ_F64);
+pub const XYZ_TO_DISPLAY_P3: [[f32; 3]; 3] = matrix_f32(XYZ_TO_DISPLAY_P3_F64);
+pub const ADOBE_RGB_TO_XYZ: [[f32; 3]; 3] = matrix_f32(ADOBE_RGB_TO_XYZ_F64);
+pub const XYZ_TO_ADOBE_RGB: [[f32; 3]; 3] = matrix_f32(XYZ_TO_ADOBE_RGB_F64);
+
+const fn matrix_f32(matrix: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut result = [[0.0; 3]; 3];
+    let mut row = 0;
+    while row < 3 {
+        result[row] = [
+            matrix[row][0] as f32,
+            matrix[row][1] as f32,
+            matrix[row][2] as f32,
+        ];
+        row += 1;
+    }
+    result
+}
+
+/// The standalone pipeline's supported RGB primaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RgbColorSpace {
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    ProPhotoRgb,
+    Rec2020,
+    Aces2065,
+}
+
+impl RgbColorSpace {
+    pub const ALL: [Self; 6] = [
+        Self::Srgb,
+        Self::DisplayP3,
+        Self::AdobeRgb,
+        Self::ProPhotoRgb,
+        Self::Rec2020,
+        Self::Aces2065,
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "sRGB" => Some(Self::Srgb),
+            "Display P3" => Some(Self::DisplayP3),
+            "Adobe RGB" | "Adobe RGB (1998)" => Some(Self::AdobeRgb),
+            "ProPhoto RGB" => Some(Self::ProPhotoRgb),
+            "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => Some(Self::Rec2020),
+            "ACES2065-1" => Some(Self::Aces2065),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Srgb => "sRGB",
+            Self::DisplayP3 => "Display P3",
+            Self::AdobeRgb => "Adobe RGB",
+            Self::ProPhotoRgb => "ProPhoto RGB",
+            Self::Rec2020 => "Rec. 2020",
+            Self::Aces2065 => "ACES2065-1",
+        }
+    }
+
+    pub const fn transfer(self) -> crate::precision::TransferFunction {
+        use crate::precision::TransferFunction as Transfer;
+        match self {
+            Self::Srgb | Self::DisplayP3 => Transfer::Srgb,
+            Self::AdobeRgb => Transfer::AdobeRgb,
+            Self::ProPhotoRgb => Transfer::ProPhotoRgb,
+            Self::Rec2020 => Transfer::Rec2020,
+            Self::Aces2065 => Transfer::Linear,
+        }
+    }
+
+    pub const fn rgb_to_xyz(self) -> [[f64; 3]; 3] {
+        match self {
+            Self::Srgb => SRGB_TO_XYZ_F64,
+            Self::DisplayP3 => DISPLAY_P3_TO_XYZ_F64,
+            Self::AdobeRgb => ADOBE_RGB_TO_XYZ_F64,
+            Self::ProPhotoRgb => PROPHOTO_TO_XYZ_F64,
+            Self::Rec2020 => REC2020_TO_XYZ_F64,
+            Self::Aces2065 => ACES_TO_XYZ_F64,
+        }
+    }
+
+    pub const fn xyz_to_rgb(self) -> [[f64; 3]; 3] {
+        match self {
+            Self::Srgb => XYZ_TO_SRGB_F64,
+            Self::DisplayP3 => XYZ_TO_DISPLAY_P3_F64,
+            Self::AdobeRgb => XYZ_TO_ADOBE_RGB_F64,
+            Self::ProPhotoRgb => XYZ_TO_PROPHOTO_F64,
+            Self::Rec2020 => XYZ_TO_REC2020_F64,
+            Self::Aces2065 => XYZ_TO_ACES_F64,
+        }
+    }
+
+    /// RGB to and from D65-relative XYZ for display or perceptual compression.
+    pub fn d65_matrices(self) -> ([[f64; 3]; 3], [[f64; 3]; 3]) {
+        let rgb_to_xyz = self.rgb_to_xyz();
+        let xyz_to_rgb = self.xyz_to_rgb();
+        let native = match self {
+            Self::ProPhotoRgb => xy_to_xyz_f64(0.3457, 0.3585),
+            Self::Aces2065 => xy_to_xyz_f64(0.32168, 0.33767),
+            _ => return (rgb_to_xyz, xyz_to_rgb),
+        };
+        let d65 = xy_to_xyz_f64(0.3127, 0.329);
+        (
+            mat3_product_f64(chromatic_adaptation_matrix_f64(native, d65), rgb_to_xyz),
+            mat3_product_f64(xyz_to_rgb, chromatic_adaptation_matrix_f64(d65, native)),
+        )
+    }
+}
+
+pub fn mat3_product_f64(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    a.map(|row| std::array::from_fn(|j| row[0] * b[0][j] + row[1] * b[1][j] + row[2] * b[2][j]))
+}
 
 /// CIE XYZ (D65) → sRGB linear.
 /// Exact inverse of the 4-digit SRGB_TO_XYZ above.
@@ -273,6 +415,24 @@ pub fn chromatic_adaptation_matrix_f64(src_white: [f64; 3], dst_white: [f64; 3])
     von_kries(src_white, dst_white, &FWD, &INV)
 }
 
+/// Bradford white adaptation used by ICC RGB matrix profiles.
+pub fn chromatic_adaptation_matrix_bradford_f64(
+    src_white: [f64; 3],
+    dst_white: [f64; 3],
+) -> [[f64; 3]; 3] {
+    const FWD: [[f64; 3]; 3] = [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ];
+    const INV: [[f64; 3]; 3] = [
+        [0.9869929054667123, -0.1470542564209901, 0.1599626516637312],
+        [0.4323052697233945, 0.5183602715367776, 0.0492912282128556],
+        [-0.0085286645751773, 0.0400428216540849, 0.96848669578755],
+    ];
+    von_kries(src_white, dst_white, &FWD, &INV)
+}
+
 /// CAT16 (Li et al. 2017) von Kries chromatic adaptation. Same form as
 /// `chromatic_adaptation_matrix_f64` (CAT02) but with the CIECAM16 cone
 /// matrix `M16`, which avoids CAT02's cone-primary instabilities around
@@ -443,6 +603,35 @@ mod tests {
                 rgb[i],
                 rgb2[i]
             );
+        }
+    }
+
+    #[test]
+    fn wide_gamut_matrices_round_trip_in_both_precisions() {
+        for (space, forward, inverse) in [
+            (
+                RgbColorSpace::DisplayP3,
+                DISPLAY_P3_TO_XYZ,
+                XYZ_TO_DISPLAY_P3,
+            ),
+            (RgbColorSpace::AdobeRgb, ADOBE_RGB_TO_XYZ, XYZ_TO_ADOBE_RGB),
+            (RgbColorSpace::ProPhotoRgb, PROPHOTO_TO_XYZ, XYZ_TO_PROPHOTO),
+        ] {
+            let mul64 = |matrix: [[f64; 3]; 3], rgb: [f64; 3]| {
+                matrix.map(|row| row.into_iter().zip(rgb).map(|(a, b)| a * b).sum::<f64>())
+            };
+            for rgb in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0.03, 0.34, 0.81]] {
+                let restored = mul64(space.xyz_to_rgb(), mul64(space.rgb_to_xyz(), rgb));
+                let rgb32 = rgb.map(|v| v as f32);
+                let restored32 = mat3_mul(&inverse, mat3_mul(&forward, rgb32));
+                for i in 0..3 {
+                    assert!((restored[i] - rgb[i]).abs() < 1e-5, "{space:?}: {rgb:?}");
+                    assert!(
+                        (restored32[i] - rgb32[i]).abs() < 1e-5,
+                        "{space:?}: {rgb:?}"
+                    );
+                }
+            }
         }
     }
 }

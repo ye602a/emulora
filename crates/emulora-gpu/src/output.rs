@@ -21,6 +21,20 @@ pub struct DisplayRegion {
 /// happen after submitted work has run, but never returns a successful output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OutputError {
+    #[error("multiple exposure requires at least one image layer")]
+    EmptyExposureLayers,
+    #[error("exposure layer {layer} has dimensions {actual:?}, expected {expected:?}")]
+    ExposureSizeMismatch {
+        layer: usize,
+        expected: [u32; 2],
+        actual: [u32; 2],
+    },
+    #[error("exposure layer {layer} weight must be finite and nonnegative")]
+    InvalidExposureWeight { layer: usize },
+    #[error("use the color-space-aware resident API for this output recipe")]
+    OutputColorSpaceRequired,
+    #[error("ACES2065-1 output is linear and cannot enable CCTF encoding")]
+    LinearOnlyOutput,
     #[error("negative bleach bypass requires a calibrated colour negative on CPU or Vulkan")]
     UnsupportedNegativeBleach,
     #[error("negative hue requires a prepared spectral colour print on CPU or Vulkan")]
@@ -79,7 +93,7 @@ pub struct FilmOutput<'a> {
     pub buffer: &'a wgpu::Buffer,
     pub width: u32,
     pub height: u32,
-    /// Mirrors the original chain's final optional sRGB transfer encoding.
+    /// Whether the final transfer encoding for the requested color space was applied.
     pub cctf_encoding: bool,
 }
 

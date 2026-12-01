@@ -1,6 +1,8 @@
 // Exact f32 -> round(f64(value) * 65535) using the f32 significand.
 // A plain f32 multiply can round across half-code boundaries. Integer arithmetic
 // preserves the existing CPU result without requiring shader f64 support.
+// This conversion writes packed RGB16 output. Display extraction copies f32
+// samples at 100% and has its own f32 area-reduction rule when shrinking.
 struct Quantize { channels:u32, row_stride:u32, unused0:u32, unused1:u32 }
 @group(0) @binding(0) var<storage,read> source:array<f32>;
 @group(0) @binding(1) var<storage,read_write> packed:array<u32>;

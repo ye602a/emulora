@@ -2,6 +2,48 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::output::OutputError;
+use emulora_math::image::ImageBuf;
+
+/// A prepared, scene-linear RGB image sharing the recipe's input primaries.
+#[derive(Clone, Copy)]
+pub struct ExposureLayer<'a> {
+    pub image: &'a ImageBuf,
+    /// Multiplier on the layer's linear film exposure after camera optics.
+    /// One stop is a factor of two. Weights are summed without normalization.
+    pub weight: f32,
+}
+
+/// GPU front-pass matrix prepared for this layer, using the chain's upsampler
+/// and spectral calibration. The matrix includes this image's metered exposure.
+#[derive(Clone, Copy)]
+pub struct PreparedExposureLayer<'a> {
+    pub exposure: ExposureLayer<'a>,
+    pub front_matrix: [[f64; 3]; 3],
+}
+
+/// Check the layer list before resizing, processing, or touching GPU state.
+pub fn validate_exposure_layers<'a>(
+    layers: impl IntoIterator<Item = ExposureLayer<'a>>,
+) -> Result<&'a ImageBuf, OutputError> {
+    let mut layers = layers.into_iter().peekable();
+    let first = layers.peek().ok_or(OutputError::EmptyExposureLayers)?.image;
+    let expected = [first.width, first.height];
+    for (layer, exposure) in layers.enumerate() {
+        let actual = [exposure.image.width, exposure.image.height];
+        if actual != expected {
+            return Err(OutputError::ExposureSizeMismatch {
+                layer,
+                expected,
+                actual,
+            });
+        }
+        crate::output::validate_rgb_image(exposure.image)?;
+        if !exposure.weight.is_finite() || exposure.weight < 0.0 {
+            return Err(OutputError::InvalidExposureWeight { layer });
+        }
+    }
+    Ok(first)
+}
 
 /// Host-owned identity of immutable input pixels.
 ///

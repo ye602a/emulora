@@ -25,6 +25,8 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
         for(var y=first.y;y<last.y;y++) {
             var row=vec3<u32>(0);
             for(var x=first.x;x<last.x;x++) {
+                // Keep the existing f32 thumbnail area reduction. The packed
+                // RGB16 output kernel uses exact half-code rounding separately.
                 row+=vec3<u32>(floor(clamp(pixel(vec2<u32>(x,y)),vec3<f32>(0),vec3<f32>(1))*65535.0+0.5));
             }
             total+=vec3<f32>(row);

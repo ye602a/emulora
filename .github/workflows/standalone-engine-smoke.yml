@@ -73,6 +73,12 @@ jobs:
       - name: Test CPU reference math and film-model crates
         run: cargo test --locked -p emulora-math -p emulora-model -p emulora-core --lib
 
+      - name: Round-trip tagged raster input and CLI exports
+        run: |
+          cargo test --locked -p emulora-photo-input --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p emulora-cli --test color_io
+
       - name: Compile full-chain cache and output regressions
         run: cargo test --locked -p emulora-core -p emulora-gpu --tests --no-run
 
@@ -148,6 +154,9 @@ jobs:
           cargo test --locked -p emulora-gpu --lib output_mapping_completes_with_its_submission_and_abandoned_encoding_recovers -- --nocapture
           cargo test --locked -p emulora-gpu --test output_kernels -- --nocapture
           cargo test --locked -p emulora-core --test negative_cache --test gpu_output -- --nocapture
+
+      - name: Verify linear multiple exposure and single-frame cache isolation
+        run: cargo test --locked -p emulora-core --test multiple_exposure -- --test-threads=1
 
       - name: Preserve cooperative cancellation and exact physical output
         run: cargo test --locked -p emulora-gpu --test cooperative_submission -- --nocapture

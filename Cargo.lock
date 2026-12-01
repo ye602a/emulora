@@ -3792,6 +3792,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "tiff",
 ]
 
 [[package]]
@@ -3852,6 +3853,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "winit",
 ]
 
 [[package]]
@@ -3890,6 +3892,9 @@ dependencies = [
  "rawler",
  "rayon",
  "emulora-math",
+ "moxcms",
+ "png",
+ "tiff",
 ]
 
 [[package]]

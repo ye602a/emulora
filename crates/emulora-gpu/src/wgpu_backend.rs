@@ -2,6 +2,9 @@
 #[path = "border_135_shaders.rs"]
 mod border_135_shaders;
 #[cfg(feature = "wgpu-backend")]
+#[path = "exposure_input.rs"]
+mod exposure_input;
+#[cfg(feature = "wgpu-backend")]
 #[path = "film_output.rs"]
 mod film_output;
 #[cfg(feature = "wgpu-backend")]
@@ -19,6 +22,8 @@ use std::borrow::Cow;
 
 #[cfg(feature = "wgpu-backend")]
 use emulora_math::image::ImageBuf;
+#[cfg(feature = "wgpu-backend")]
+use exposure_input::{FilmInput, FrontUniform};
 
 #[cfg(feature = "wgpu-backend")]
 use crate::{ComputeBackend, Lut3D, cpu_backend};
@@ -1073,7 +1078,8 @@ impl WgpuBackend {
     /// same-device consumers. Publication/recycling follows consumer completion.
     fn with_film_output_impl<Encoded, R>(
         &self,
-        p: &crate::FilmChainParams<'_>,
+        input: FilmInput<'_, '_>,
+        space: emulora_math::colorspace::RgbColorSpace,
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
         consume: impl FnOnce(
@@ -1084,8 +1090,54 @@ impl WgpuBackend {
         finish: impl FnOnce(Encoded) -> Result<R, OutputError>,
     ) -> Result<R, OutputError> {
         use border_135_shaders as shaders;
+        use emulora_math::precision::TransferFunction;
         use wgpu::util::DeviceExt;
         options.check_cancelled()?;
+        let (p, layers) = match input {
+            FilmInput::Single(params) => (params, None),
+            FilmInput::Multiple(params, layers) => {
+                let first =
+                    crate::validate_exposure_layers(layers.iter().map(|layer| layer.exposure))?;
+                let expected = [params.image.width, params.image.height];
+                let actual = [first.width, first.height];
+                if actual != expected {
+                    return Err(OutputError::ExposureSizeMismatch {
+                        layer: 0,
+                        expected,
+                        actual,
+                    });
+                }
+                (params, Some(layers))
+            }
+        };
+        let options = if layers.is_some() {
+            FilmRenderOptions {
+                source: None,
+                isolate_photo_caches: true,
+                ..options
+            }
+        } else {
+            options
+        };
+        let active_layers = layers
+            .into_iter()
+            .flatten()
+            .filter(|layer| layer.exposure.weight > 0.0);
+        let mut first_two = active_layers.clone();
+        let first_layer = first_two.next();
+        let single_layer =
+            first_layer.filter(|layer| layer.exposure.weight == 1.0 && first_two.next().is_none());
+        let combined = first_layer.is_some() && single_layer.is_none();
+        let dark = layers.is_some() && first_layer.is_none();
+        let transfer = if p.output_cctf_encoding {
+            let transfer = space.transfer();
+            if transfer == TransferFunction::Linear {
+                return Err(OutputError::LinearOnlyOutput);
+            }
+            transfer
+        } else {
+            TransferFunction::Linear
+        };
         let [width, height] = p
             .border_135
             .as_ref()
@@ -1196,7 +1248,13 @@ impl WgpuBackend {
         // (~0.5 GB/s) blit on this unified-memory GPU. With
         // MAPPABLE_PRIMARY_BUFFERS we create buf_a already mapped (MAP_WRITE)
         // and memcpy the input straight into its (shared) memory — no staging.
-        let input_f32 = negative_hit.is_none().then(|| scalars_to_f32(&image.data));
+        let input_f32 = (negative_hit.is_none() && !combined && !dark).then(|| {
+            scalars_to_f32(
+                &single_layer
+                    .map_or(image, |layer| layer.exposure.image)
+                    .data,
+            )
+        });
         let buf_a = if let Some(pair) = work_pair.as_ref() {
             let buf = pair.a.clone();
             // A reused buffer must be fully overwritten for each new image.
@@ -1501,7 +1559,13 @@ impl WgpuBackend {
 
         // ── Build bind groups (per dispatch, but no buffer creation) ─────
         let workgroup_size = 1024u32;
+        let front_lut_size = match &p.front {
+            crate::FrontPass::Hanatos2025 { tc_lut, .. } => tc_lut.size as u32,
+            crate::FrontPass::Mallett2019 { .. } => 0,
+        };
 
+        let sum = combined.then(|| make_img_buf("multiple_exposure_sum"));
+        let film_exposure = sum.as_ref().unwrap_or(&buf_b);
         // A completed density hit bypasses the entire front pass, including
         // its CPU conversions, LUT uploads, uniforms and bind groups.
         let filming_state = negative_hit.is_none().then(|| {
@@ -1518,34 +1582,20 @@ impl WgpuBackend {
             // Front pass (hanatos LUT lookup or mallett matmul). Both shaders
             // share this uniform layout; `lut_size` is hanatos-only (0 for
             // mallett, where the field is a pad).
-            #[repr(C)]
-            #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-            struct FrontParams {
-                width: u32,
-                height: u32,
-                lut_size: u32,
-                _pad: u32,
-                col0: [f32; 4],
-                col1: [f32; 4],
-                col2: [f32; 4],
-            }
-            let (m, front_lut_size) = match &p.front {
-                crate::FrontPass::Hanatos2025 {
-                    tc_lut,
-                    rgb_to_adapted_xyz,
-                } => (rgb_to_adapted_xyz, tc_lut.size as u32),
-                crate::FrontPass::Mallett2019 { matrix } => (matrix, 0u32),
-            };
-            let front_params = FrontParams {
-                width,
-                height,
-                lut_size: front_lut_size,
-                _pad: 0,
-                col0: [m[0][0] as f32, m[1][0] as f32, m[2][0] as f32, 0.0],
-                col1: [m[0][1] as f32, m[1][1] as f32, m[2][1] as f32, 0.0],
-                col2: [m[0][2] as f32, m[1][2] as f32, m[2][2] as f32, 0.0],
-            };
-            let front_params_buf = mk_uniform("front_params", bytemuck::bytes_of(&front_params));
+            let front_matrix = single_layer.map_or(p.front.matrix(), |layer| &layer.front_matrix);
+            let front_params = FrontUniform::new([width, height], front_lut_size, front_matrix);
+            let front_params_buf =
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("front_params"),
+                        contents: bytemuck::bytes_of(&front_params),
+                        usage: wgpu::BufferUsages::UNIFORM
+                            | if combined {
+                                wgpu::BufferUsages::COPY_DST
+                            } else {
+                                wgpu::BufferUsages::empty()
+                            },
+                    });
 
             let film_density_params = DensityParams {
                 width,
@@ -1681,7 +1731,7 @@ impl WgpuBackend {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: buf_b.as_entire_binding(),
+                            resource: film_exposure.as_entire_binding(),
                         },
                         shaders::uniform_entry(border_uniform.as_ref(), &log10_params_buf, 2),
                     ][..2 + usize::from(has_latent)],
@@ -1700,7 +1750,7 @@ impl WgpuBackend {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: buf_b.as_entire_binding(),
+                        resource: film_exposure.as_entire_binding(),
                     }, // log_raw
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1717,8 +1767,11 @@ impl WgpuBackend {
                 ],
             });
             (
-                front_pipe,
-                bg_front,
+                DispatchJob {
+                    _params_buf: front_params_buf,
+                    pipeline: front_pipe,
+                    bg: bg_front,
+                },
                 _front_tc_lut,
                 bg_log10,
                 bg_density_film,
@@ -1989,49 +2042,79 @@ impl WgpuBackend {
             // pair. Downstream printing is free to overwrite this private copy.
             encoder.copy_buffer_to_buffer(snapshot, 0, &buf_a, 0, img_bytes as u64);
         } else {
-            let (front_pipe, bg_front, _tc_lut, bg_log10, bg_density_film) =
+            let (front, _tc_lut, bg_log10, bg_density_film) =
                 filming_state.as_ref().expect("uncached filming state");
-            dispatch(&mut encoder, &front_pipe.pipeline, bg_front, n_pixels);
-            // 1a. Highlight boost on raw, before optical scatter.
-            if let Some(hs) = highlight_state.as_ref() {
-                hs.encode_passes(&mut encoder);
-            }
-            // 1a. Camera diffusion filter in-place on buf_b (raw), before
-            //     halation — mirrors the CPU filming order.
-            if let Some(ds) = diffusion_state.as_ref() {
-                ds.encode_passes(&mut encoder);
-            }
-            // 1b. Camera lens blur on raw, after camera diffusion and before halation.
-            if let Some(bs) = camera_lens_blur_state.as_ref() {
+            let encode_linear_exposure = |encoder: &mut wgpu::CommandEncoder, wait_ms: &mut f32| {
+                dispatch(encoder, &front.pipeline.pipeline, &front.bg, n_pixels);
+                // Camera/film optics stay on linear raw, in the original order.
+                if let Some(hs) = highlight_state.as_ref() {
+                    hs.encode_passes(encoder);
+                }
+                if let Some(ds) = diffusion_state.as_ref() {
+                    ds.encode_passes(encoder);
+                }
                 let wg_xy = (width.div_ceil(16), height.div_ceil(16));
-                bs.encode_passes(&mut encoder, wg_xy, &buf_b);
-            }
-            // 1b. Halation in-place on buf_b. Uses buf_a as blur scratch (the
-            //     input RGB image is no longer needed), buf_c / buf_d for the
-            //     scatter outputs and halation accumulator.
-            if let Some(hs) = halation_state.as_ref() {
-                let wg_xy = (width.div_ceil(16), height.div_ceil(16));
-                hs.encode_passes(
-                    &mut encoder,
-                    n_pixels,
-                    workgroup_size,
-                    wg_xy,
-                    &mut |encoder| {
+                if let Some(bs) = camera_lens_blur_state.as_ref() {
+                    bs.encode_passes(encoder, wg_xy, &buf_b);
+                }
+                if let Some(hs) = halation_state.as_ref() {
+                    hs.encode_passes(encoder, n_pixels, workgroup_size, wg_xy, &mut |encoder| {
                         if detailed {
-                            stage_wait_ms += checkpoint(encoder)?;
+                            *wait_ms += checkpoint(encoder)?;
                             options.check_cancelled()?;
                         }
                         Ok(())
-                    },
-                )?;
-            }
-            if detailed {
-                stage_wait_ms += checkpoint(&mut encoder)?;
-                options.check_cancelled()?;
+                    })?;
+                }
+                if detailed {
+                    *wait_ms += checkpoint(encoder)?;
+                    options.check_cancelled()?;
+                }
+                Ok::<(), OutputError>(())
+            };
+
+            if dark {
+                encoder.clear_buffer(&buf_b, 0, None);
+            } else if let Some(sum) = sum.as_ref() {
+                let accumulation = self.exposure_accumulation_pipeline();
+                for (index, layer) in active_layers.enumerate() {
+                    // Submit the common two-layer case together, and cap
+                    // staging at two input planes for longer stacks.
+                    if index != 0 && index.is_multiple_of(2) {
+                        stage_wait_ms += checkpoint(&mut encoder)?;
+                    }
+                    options.check_cancelled()?;
+                    let uniform =
+                        FrontUniform::new([width, height], front_lut_size, &layer.front_matrix);
+                    self.stage_exposure_layer(
+                        &mut encoder,
+                        layer.exposure.image,
+                        &uniform,
+                        &buf_a,
+                        &front._params_buf,
+                    );
+                    encode_linear_exposure(&mut encoder, &mut stage_wait_ms)?;
+                    let accumulate = self.exposure_accumulation(
+                        &accumulation,
+                        &buf_b,
+                        sum,
+                        n_pixels,
+                        layer.exposure.weight,
+                        index == 0,
+                    );
+                    dispatch(
+                        &mut encoder,
+                        &accumulate.pipeline.pipeline,
+                        &accumulate.bg,
+                        n_pixels,
+                    );
+                }
+            } else {
+                encode_linear_exposure(&mut encoder, &mut stage_wait_ms)?;
             }
             // ── DIR couplers state ────────────────────────────────────────────
             // Allocated lazily when the DIR stage is active. Reads buf_a
-            // (density_cmy from film density curve) and buf_b (log_raw),
+            // (density_cmy from film density curve) and the log exposure,
             // produces a corrected buf_a via re-interpolation of
             // `density_curves_0` against `log_raw - correction`. Uses three
             // owned scratch buffers (correction, mid, accumulator). buf_a is
@@ -2042,19 +2125,20 @@ impl WgpuBackend {
                 .dir_couplers
                 .as_ref()
                 .filter(|_| negative_hit.is_none())
-                .map(|dp| build_dir_state(&self.device, dp, width, height, &buf_a, &buf_b, self));
-            // 2. log10 in-place on buf_b: raw → log_raw (3 channels per thread).
+                .map(|dp| {
+                    build_dir_state(&self.device, dp, width, height, &buf_a, film_exposure, self)
+                });
+            // 2. Convert the combined film exposure in place to log10.
             let (log10_pipe, log10_bg, _keepalive) = bg_log10;
             dispatch(&mut encoder, &log10_pipe.pipeline, log10_bg, n_pixels);
-            // 3. Density curve (film, normalized): buf_b (log_raw) → buf_a (density_cmy)
+            // 3. Evaluate the film curve into buf_a (density_cmy).
             dispatch(
                 &mut encoder,
                 &density_pipe.pipeline,
                 bg_density_film,
                 n_pixels,
             );
-            // 3b. DIR couplers (operates on buf_a, mutates buf_b → log_raw_corrected,
-            //     re-interps density curve back into buf_a).
+            // 3b. DIR corrects log exposure and re-interpolates density into buf_a.
             if let Some(ds) = dir_state.as_ref() {
                 let wg_xy = (width.div_ceil(16), height.div_ceil(16));
                 ds.encode_passes(
@@ -2149,7 +2233,7 @@ impl WgpuBackend {
         let gamut_state = p
             .gamut
             .as_ref()
-            .map(|gp| build_gamut_state(&self.device, gp, &buf_b, n_pixels, self));
+            .map(|gp| build_gamut_state(&self.device, gp, space, &buf_b, n_pixels, self));
 
         // ── Glare state ──────────────────────────────────────────────────
         // Applied in place on buf_b (the scan_spectral output) just before
@@ -2188,8 +2272,7 @@ impl WgpuBackend {
             .enlarger_diffusion
             .as_ref()
             .map(|_| build_linear_to_log_state(&self.device, n_pixels, &buf_b, self));
-        let post_scan_state =
-            build_post_scan_state(&self.device, n_pixels, p.output_cctf_encoding, &buf_b, self);
+        let post_scan_state = build_post_scan_state(&self.device, n_pixels, transfer, &buf_b, self);
 
         // 4 + 5. Printing: print_spectral (buf_a → buf_b) then the print
         //     density curve (buf_b → buf_a). Skipped for scan_film — the
@@ -2773,6 +2856,27 @@ impl ComputeBackend for WgpuBackend {
         options: FilmRenderOptions<'_>,
     ) -> Result<Option<ImageBuf>, OutputError> {
         self.run_film_chain_with_options(params, options).map(Some)
+    }
+
+    fn try_run_film_chain_in_color_space(
+        &self,
+        params: &crate::FilmChainParams<'_>,
+        space: emulora_math::colorspace::RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<Option<ImageBuf>, OutputError> {
+        self.run_film_chain_region_in_color_space(params, space, options, None)
+            .map(Some)
+    }
+
+    fn try_run_multiple_exposures(
+        &self,
+        params: &crate::FilmChainParams<'_>,
+        layers: &[crate::PreparedExposureLayer<'_>],
+        space: emulora_math::colorspace::RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<Option<ImageBuf>, OutputError> {
+        self.run_multiple_exposures(params, layers, space, options)
+            .map(Some)
     }
 
     fn resident_chain_applies_post_scan(&self) -> bool {
@@ -4209,7 +4313,7 @@ fn build_linear_to_log_state(
 fn build_post_scan_state(
     device: &wgpu::Device,
     n_pixels: u32,
-    output_cctf_encoding: bool,
+    transfer: emulora_math::precision::TransferFunction,
     img: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> InplaceUnaryState {
@@ -4218,7 +4322,7 @@ fn build_post_scan_state(
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     struct Params {
         n_pixels: u32,
-        output_cctf_encoding: u32,
+        transfer: u32,
         _pad: [u32; 2],
     }
     let pipe = backend.cached_pipeline(
@@ -4232,7 +4336,7 @@ fn build_post_scan_state(
         label: Some("post_scan_params"),
         contents: bytemuck::bytes_of(&Params {
             n_pixels,
-            output_cctf_encoding: u32::from(output_cctf_encoding),
+            transfer: transfer as u32,
             _pad: [0; 2],
         }),
         usage: wgpu::BufferUsages::UNIFORM,
@@ -5414,6 +5518,7 @@ struct GamutState {
 fn build_gamut_state(
     device: &wgpu::Device,
     gp: &crate::GamutGpuParams<'_>,
+    space: emulora_math::colorspace::RgbColorSpace,
     buf_b: &wgpu::Buffer,
     n_pixels: u32,
     backend: &WgpuBackend,
@@ -5437,7 +5542,12 @@ fn build_gamut_state(
         knee: [f32; 4],
         lightness: [f32; 4],
         lspace: [f32; 4],
+        rgb_to_xyz: [[f32; 4]; 3],
+        xyz_to_rgb: [[f32; 4]; 3],
     }
+    let (rgb_to_xyz, xyz_to_rgb) = space.d65_matrices();
+    let vec4_rows =
+        |matrix: [[f64; 3]; 3]| matrix.map(|[x, y, z]| [x as f32, y as f32, z as f32, 0.0]);
     let lightness = match gp.lightness {
         Some([t, l, p]) => [t, l, p, 1.0],
         None => [0.0, 1.0, 1.0, 0.0],
@@ -5451,7 +5561,18 @@ fn build_gamut_state(
             n_h: gp.n_h,
             knee: [gp.knee[0], gp.knee[1], gp.knee[2], 0.0],
             lightness,
-            lspace: [gp.l_white, gp.l_min, gp.l_max, 0.0],
+            lspace: [
+                gp.l_white,
+                gp.l_min,
+                gp.l_max,
+                if space == emulora_math::colorspace::RgbColorSpace::Srgb {
+                    0.0
+                } else {
+                    1.0
+                },
+            ],
+            rgb_to_xyz: vec4_rows(rgb_to_xyz),
+            xyz_to_rgb: vec4_rows(xyz_to_rgb),
         }),
         usage: wgpu::BufferUsages::UNIFORM,
     });

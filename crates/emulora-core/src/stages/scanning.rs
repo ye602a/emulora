@@ -271,7 +271,7 @@ pub(crate) fn scan_with_negative(
     let viewing_white = [vx / vy, 1.0f64, (1.0 - vx - vy) / vy];
     let output_white = spectral::colorspace_white_xyz_f64(&params.io.output_color_space);
     let adapt = colorspace::chromatic_adaptation_matrix_f64(viewing_white, output_white);
-    let base_xyz_to_rgb = output_colorspace_from_xyz_f64(&params.io.output_color_space);
+    let base_xyz_to_rgb = output_space(&params.io.output_color_space).xyz_to_rgb();
 
     // Dispatch spectral integration to backend (GPU or CPU). The backend
     // applies the two matrices in sequence — we pass them separately.
@@ -465,8 +465,9 @@ pub(crate) fn scan_with_negative(
     // matches Python bit-for-bit.
     let zero = from_f64(0.0);
     let one = from_f64(1.0);
-    if params.io.output_cctf_encoding {
-        let m = rgb_to_rgb_identity_matrix(&params.io.output_color_space);
+    let space = output_space(&params.io.output_color_space);
+    if params.io.output_cctf_encoding && space == colorspace::RgbColorSpace::Srgb {
+        let m = srgb_identity_matrix();
         rgb.data.par_chunks_exact_mut(3).for_each(|px| {
             let r = px[0] as f64;
             let g = px[1] as f64;
@@ -479,9 +480,10 @@ pub(crate) fn scan_with_negative(
             px[2] = emulora_math::precision::srgb_encode(from_f64(b2).clamp(zero, one));
         });
     } else {
-        rgb.data
-            .par_iter_mut()
-            .for_each(|v| *v = (*v).clamp(zero, one));
+        let transfer = output_transfer(space, params.io.output_cctf_encoding);
+        rgb.data.par_iter_mut().for_each(|v| {
+            *v = transfer.encode((*v).clamp(zero, one));
+        });
     }
 
     rgb
@@ -493,15 +495,9 @@ pub(crate) fn scan_with_negative(
 /// (CAT02 collapses to identity when src/dst whites match), but the
 /// product of 4-decimal-rounded sRGB matrices isn't exactly the
 /// identity in f64.
-fn rgb_to_rgb_identity_matrix(name: &str) -> [[f64; 3]; 3] {
-    let xyz_to_rgb = output_colorspace_from_xyz_f64(name);
-    let rgb_to_xyz = match name {
-        "sRGB" => colorspace::SRGB_TO_XYZ_F64,
-        "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ_F64,
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ_F64,
-        "ACES2065-1" => colorspace::ACES_TO_XYZ_F64,
-        _ => colorspace::SRGB_TO_XYZ_F64,
-    };
+fn srgb_identity_matrix() -> [[f64; 3]; 3] {
+    let xyz_to_rgb = colorspace::XYZ_TO_SRGB_F64;
+    let rgb_to_xyz = colorspace::SRGB_TO_XYZ_F64;
     let mut m = [[0.0f64; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -532,12 +528,17 @@ pub fn select_illuminant_f64(name: &str) -> &'static [f64] {
     crate::profile_illuminant::spectrum(name).map_or(&spectral::ILLUMINANT_D50_F64, |pair| pair.1)
 }
 
-fn output_colorspace_from_xyz_f64(name: &str) -> [[f64; 3]; 3] {
-    match name {
-        "sRGB" => colorspace::XYZ_TO_SRGB_F64,
-        "ProPhoto RGB" => colorspace::XYZ_TO_PROPHOTO_F64,
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::XYZ_TO_REC2020_F64,
-        "ACES2065-1" => colorspace::XYZ_TO_ACES_F64,
-        _ => colorspace::XYZ_TO_SRGB_F64,
+pub(crate) fn output_space(name: &str) -> colorspace::RgbColorSpace {
+    colorspace::RgbColorSpace::from_name(name).unwrap_or(colorspace::RgbColorSpace::Srgb)
+}
+
+pub(crate) fn output_transfer(
+    space: colorspace::RgbColorSpace,
+    encode: bool,
+) -> emulora_math::precision::TransferFunction {
+    if encode {
+        space.transfer()
+    } else {
+        emulora_math::precision::TransferFunction::Linear
     }
 }

@@ -34,6 +34,7 @@ rfd = "0.15"
 rayon.workspace = true
 emulora-photo-input.workspace = true
 raw-window-handle = "0.6"
+winit = { version = "0.30.13", default-features = false }
 
 # macOS-only: tag the CAMetalLayer's colorspace as sRGB so the OS
 # colour-manages the window correctly on wide-gamut external displays.

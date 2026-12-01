@@ -4,7 +4,10 @@ pub mod output;
 pub use output::FilmOutput;
 pub use output::{DisplayRegion, OutputError, Rgb16Image};
 mod render;
-pub use render::{FilmRenderOptions, FilmSubmissionPolicy, SourceIdentity};
+pub use render::{
+    ExposureLayer, FilmRenderOptions, FilmSubmissionPolicy, PreparedExposureLayer, SourceIdentity,
+    validate_exposure_layers,
+};
 #[cfg(feature = "wgpu-backend")]
 mod negative_cache;
 #[cfg(feature = "wgpu-backend")]
@@ -164,6 +167,31 @@ pub trait ComputeBackend: Send + Sync {
         let result = self.try_run_film_chain(params);
         options.check_cancelled()?;
         Ok(result)
+    }
+
+    /// Run with an explicit non-sRGB output transfer and gamut. Backends that
+    /// do not implement this path leave rendering to the per-stage methods.
+    fn try_run_film_chain_in_color_space(
+        &self,
+        _params: &FilmChainParams<'_>,
+        _space: emulora_math::colorspace::RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<Option<ImageBuf>, output::OutputError> {
+        options.check_cancelled()?;
+        Ok(None)
+    }
+
+    /// Fuse independent linear exposures into one resident film development.
+    /// Backends without this path defer to the stage-by-stage pipeline.
+    fn try_run_multiple_exposures(
+        &self,
+        _params: &FilmChainParams<'_>,
+        _layers: &[PreparedExposureLayer<'_>],
+        _space: emulora_math::colorspace::RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<Option<ImageBuf>, OutputError> {
+        options.check_cancelled()?;
+        Ok(None)
     }
 
     /// True when `try_run_film_chain` returns the same post-scan output that
@@ -351,6 +379,17 @@ pub enum FrontPass<'a> {
     /// Mallett2019 reflectance-basis upsampling: one rgb → raw 3×3 matmul
     /// (`core · M_cs`, see `emulora-core/src/mallett.rs`).
     Mallett2019 { matrix: [[f64; 3]; 3] },
+}
+
+impl FrontPass<'_> {
+    pub fn matrix(&self) -> &[[f64; 3]; 3] {
+        match self {
+            Self::Hanatos2025 {
+                rgb_to_adapted_xyz, ..
+            } => rgb_to_adapted_xyz,
+            Self::Mallett2019 { matrix } => matrix,
+        }
+    }
 }
 
 /// Pre-computed plan for the GPU-resident diffusion filter. The per-channel
