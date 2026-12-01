@@ -1,6 +1,6 @@
 use emulora_gpu::{
-    ComputeBackend, ExposureLayer, FilmRenderOptions, OutputError, PreparedExposureLayer,
-    validate_exposure_layers,
+    ComputeBackend, ExposureLayer, FilmRenderOptions, OutputError, OutputRequestError,
+    PreparedExposureLayer, validate_exposure_layers,
 };
 use emulora_math::{image::ImageBuf, precision::from_f32};
 use rayon::prelude::*;
@@ -24,8 +24,10 @@ impl Pipeline {
         layers: &[ExposureLayer<'_>],
         backend: &dyn ComputeBackend,
         options: FilmRenderOptions<'_>,
-    ) -> Result<ImageBuf, OutputError> {
+    ) -> Result<ImageBuf, OutputRequestError> {
         options.check_cancelled()?;
+        let space = scanning::output_space(&self.params.io.output_color_space);
+        OutputRequestError::check_color_output(space, self.params.io.output_cctf_encoding)?;
         let first = validate_exposure_layers(layers.iter().copied())?;
         let [width, height] = working_dimensions(first, self.params.io.upscale_factor);
         let border = self.prepare_border_135([width, height])?;
@@ -63,7 +65,6 @@ impl Pipeline {
                 isolate_photo_caches: true,
                 ..options
             };
-            let space = scanning::output_space(&self.params.io.output_color_space);
             let out = self
                 .with_gpu_params(working_first, border, &color_ref, |params| {
                     let prepared = usable
@@ -106,7 +107,7 @@ impl Pipeline {
             }
         }
         if border.is_some() {
-            return Err(OutputError::UnsupportedFilmBorder);
+            return Err(OutputError::UnsupportedFilmBorder.into());
         }
 
         let mut combined: Option<ImageBuf> = None;

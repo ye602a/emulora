@@ -114,7 +114,10 @@ chain with `Pipeline::try_with_resident_color_params` and pass its output
 space to the corresponding WgpuBackend `*_in_color_space` method. The
 original params-only entry points retain the sRGB transfer/gamut contract
 and continue to support linear outputs that do not need a perceptual gamut
-transform, including calibrated linear AP0 negative scans.
+transform, including calibrated linear AP0 negative scans. For recipes using
+new color options, the legacy parameter-preparation method returns no route.
+The new color and multiple-exposure methods use `OutputRequestError`, which can
+also wrap the existing `OutputError` from rendering.
 Cancellation is cooperative. Submitted commands finish before resources are
 released, and cancellation cannot retract GPU writes already executed.
 

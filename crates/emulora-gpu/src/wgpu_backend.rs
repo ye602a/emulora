@@ -1095,20 +1095,7 @@ impl WgpuBackend {
         options.check_cancelled()?;
         let (p, layers) = match input {
             FilmInput::Single(params) => (params, None),
-            FilmInput::Multiple(params, layers) => {
-                let first =
-                    crate::validate_exposure_layers(layers.iter().map(|layer| layer.exposure))?;
-                let expected = [params.image.width, params.image.height];
-                let actual = [first.width, first.height];
-                if actual != expected {
-                    return Err(OutputError::ExposureSizeMismatch {
-                        layer: 0,
-                        expected,
-                        actual,
-                    });
-                }
-                (params, Some(layers))
-            }
+            FilmInput::Multiple(params, layers) => (params, Some(layers)),
         };
         let options = if layers.is_some() {
             FilmRenderOptions {
@@ -1130,11 +1117,7 @@ impl WgpuBackend {
         let combined = first_layer.is_some() && single_layer.is_none();
         let dark = layers.is_some() && first_layer.is_none();
         let transfer = if p.output_cctf_encoding {
-            let transfer = space.transfer();
-            if transfer == TransferFunction::Linear {
-                return Err(OutputError::LinearOnlyOutput);
-            }
-            transfer
+            space.transfer()
         } else {
             TransferFunction::Linear
         };
@@ -2864,7 +2847,7 @@ impl ComputeBackend for WgpuBackend {
         space: emulora_math::colorspace::RgbColorSpace,
         options: FilmRenderOptions<'_>,
     ) -> Result<Option<ImageBuf>, OutputError> {
-        self.run_film_chain_region_in_color_space(params, space, options, None)
+        self.read_film_input(FilmInput::Single(params), space, options, None)
             .map(Some)
     }
 
@@ -2874,7 +2857,7 @@ impl ComputeBackend for WgpuBackend {
         layers: &[crate::PreparedExposureLayer<'_>],
         space: emulora_math::colorspace::RgbColorSpace,
         options: FilmRenderOptions<'_>,
-    ) -> Result<Option<ImageBuf>, OutputError> {
+    ) -> Result<Option<ImageBuf>, crate::OutputRequestError> {
         self.run_multiple_exposures(params, layers, space, options)
             .map(Some)
     }

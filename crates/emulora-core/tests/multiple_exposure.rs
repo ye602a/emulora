@@ -6,8 +6,8 @@ use emulora_core::{
     profile::load_profile_by_name,
 };
 use emulora_gpu::{
-    ComputeBackend, FilmRenderOptions, FilmSubmissionPolicy, OutputError, SourceIdentity,
-    cpu_backend::CpuBackend, wgpu_backend::WgpuBackend,
+    ComputeBackend, FilmRenderOptions, FilmSubmissionPolicy, OutputError, OutputRequestError,
+    SourceIdentity, cpu_backend::CpuBackend, wgpu_backend::WgpuBackend,
 };
 use emulora_math::{
     image::ImageBuf,
@@ -284,7 +284,10 @@ fn rejects_bad_requests_and_zero_weight_contributes_no_exposure() {
     let render = |layers: &[ExposureLayer<'_>]| {
         pipe.try_process_multiple_exposures(layers, &CpuBackend, Default::default())
     };
-    assert_eq!(render(&[]).err(), Some(OutputError::EmptyExposureLayers));
+    assert_eq!(
+        render(&[]).err(),
+        Some(OutputRequestError::EmptyExposureLayers)
+    );
     assert_eq!(
         render(&[
             unit,
@@ -294,7 +297,7 @@ fn rejects_bad_requests_and_zero_weight_contributes_no_exposure() {
             }
         ])
         .err(),
-        Some(OutputError::ExposureSizeMismatch {
+        Some(OutputRequestError::ExposureSizeMismatch {
             layer: 1,
             expected: [33, 25],
             actual: [5, 4]
@@ -307,7 +310,7 @@ fn rejects_bad_requests_and_zero_weight_contributes_no_exposure() {
                 weight
             }])
             .err(),
-            Some(OutputError::InvalidExposureWeight { layer: 0 })
+            Some(OutputRequestError::InvalidExposureWeight { layer: 0 })
         );
     }
     let cancelled = AtomicBool::new(true);
@@ -321,7 +324,7 @@ fn rejects_bad_requests_and_zero_weight_contributes_no_exposure() {
             }
         )
         .err(),
-        Some(OutputError::Cancelled)
+        Some(OutputRequestError::Render(OutputError::Cancelled))
     );
 
     let other = fixture(true);

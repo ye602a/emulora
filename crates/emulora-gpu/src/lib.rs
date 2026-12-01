@@ -2,7 +2,7 @@ pub mod cpu_backend;
 pub mod output;
 #[cfg(feature = "wgpu-backend")]
 pub use output::FilmOutput;
-pub use output::{DisplayRegion, OutputError, Rgb16Image};
+pub use output::{DisplayRegion, OutputError, OutputRequestError, Rgb16Image};
 mod render;
 pub use render::{
     ExposureLayer, FilmRenderOptions, FilmSubmissionPolicy, PreparedExposureLayer, SourceIdentity,
@@ -169,8 +169,8 @@ pub trait ComputeBackend: Send + Sync {
         Ok(result)
     }
 
-    /// Run with an explicit non-sRGB output transfer and gamut. Backends that
-    /// do not implement this path leave rendering to the per-stage methods.
+    /// Run a validated recipe with its explicit output transfer and gamut.
+    /// Backends without this path leave rendering to the per-stage methods.
     fn try_run_film_chain_in_color_space(
         &self,
         _params: &FilmChainParams<'_>,
@@ -189,7 +189,7 @@ pub trait ComputeBackend: Send + Sync {
         _layers: &[PreparedExposureLayer<'_>],
         _space: emulora_math::colorspace::RgbColorSpace,
         options: FilmRenderOptions<'_>,
-    ) -> Result<Option<ImageBuf>, OutputError> {
+    ) -> Result<Option<ImageBuf>, OutputRequestError> {
         options.check_cancelled()?;
         Ok(None)
     }

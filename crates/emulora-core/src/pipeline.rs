@@ -83,7 +83,7 @@ fn validate_spectral_recipe(params: &RuntimeParams) -> Result<(), String> {
         }
     }
     if params.io.output_cctf_encoding && params.io.output_color_space == "ACES2065-1" {
-        return Err(emulora_gpu::OutputError::LinearOnlyOutput.to_string());
+        return Err(emulora_gpu::OutputRequestError::LinearOnlyOutput.to_string());
     }
     if params.io.input_cctf_decoding {
         return Err(
@@ -1175,19 +1175,18 @@ impl Pipeline {
     /// Checked parameter preparation for scoped output consumers. Rejects empty,
     /// overflowing or malformed RGB input before auto-exposure can index it and
     /// before the consumer can encode or publish any work. A valid input still
-    /// returns `Ok(None)` when this pipeline has no resident spectral route.
+    /// returns `Ok(None)` when there is no legacy resident route. Use
+    /// `try_with_resident_color_params` for non-sRGB encoding or gamut mapping.
     pub fn try_with_resident_params<R>(
         &self,
         image: &ImageBuf,
         consume: impl FnOnce(&emulora_gpu::FilmChainParams<'_>) -> R,
     ) -> Result<Option<R>, emulora_gpu::output::OutputError> {
-        self.try_with_resident_color_params(image, |params, space| {
-            if self.requires_output_color_space(space) {
-                return Err(emulora_gpu::OutputError::OutputColorSpaceRequired);
-            }
-            Ok(consume(params))
-        })?
-        .transpose()
+        let space = stages::scanning::output_space(&self.params.io.output_color_space);
+        if self.requires_output_color_space(space) {
+            return Ok(None);
+        }
+        self.try_with_prepared_params(image, consume)
     }
 
     /// Prepare a resident render together with its output primaries. Pass the
@@ -1199,6 +1198,19 @@ impl Pipeline {
             &emulora_gpu::FilmChainParams<'_>,
             emulora_math::colorspace::RgbColorSpace,
         ) -> R,
+    ) -> Result<Option<R>, emulora_gpu::OutputRequestError> {
+        let space = stages::scanning::output_space(&self.params.io.output_color_space);
+        emulora_gpu::OutputRequestError::check_color_output(
+            space,
+            self.params.io.output_cctf_encoding,
+        )?;
+        Ok(self.try_with_prepared_params(image, |params| consume(params, space))?)
+    }
+
+    fn try_with_prepared_params<R>(
+        &self,
+        image: &ImageBuf,
+        consume: impl FnOnce(&emulora_gpu::FilmChainParams<'_>) -> R,
     ) -> Result<Option<R>, emulora_gpu::OutputError> {
         emulora_gpu::output::validate_rgb_image(image)?;
         let border = self.prepare_border_135([image.width, image.height])?;
@@ -1216,8 +1228,7 @@ impl Pipeline {
             &self.print_illuminant,
             self.print_exposure_factor,
         );
-        let space = stages::scanning::output_space(&self.params.io.output_color_space);
-        Ok(self.with_gpu_params(image, border, &color_ref, |params| consume(params, space)))
+        Ok(self.with_gpu_params(image, border, &color_ref, consume))
     }
 
     fn requires_output_color_space(&self, space: emulora_math::colorspace::RgbColorSpace) -> bool {
@@ -1229,10 +1240,6 @@ impl Pipeline {
         &self,
         dimensions: [u32; 2],
     ) -> Result<Option<emulora_gpu::FilmBorderGpuParams>, emulora_gpu::output::OutputError> {
-        if self.params.io.output_cctf_encoding && self.params.io.output_color_space == "ACES2065-1"
-        {
-            return Err(emulora_gpu::OutputError::LinearOnlyOutput);
-        }
         if self.params.film_render.negative_silver()
             != self
                 .calibration

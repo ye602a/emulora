@@ -1,7 +1,7 @@
 //! Per-call rendering identity and cooperative cancellation.
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::output::OutputError;
+use crate::output::{OutputError, OutputRequestError};
 use emulora_math::image::ImageBuf;
 
 /// A prepared, scene-linear RGB image sharing the recipe's input primaries.
@@ -24,14 +24,17 @@ pub struct PreparedExposureLayer<'a> {
 /// Check the layer list before resizing, processing, or touching GPU state.
 pub fn validate_exposure_layers<'a>(
     layers: impl IntoIterator<Item = ExposureLayer<'a>>,
-) -> Result<&'a ImageBuf, OutputError> {
+) -> Result<&'a ImageBuf, OutputRequestError> {
     let mut layers = layers.into_iter().peekable();
-    let first = layers.peek().ok_or(OutputError::EmptyExposureLayers)?.image;
+    let first = layers
+        .peek()
+        .ok_or(OutputRequestError::EmptyExposureLayers)?
+        .image;
     let expected = [first.width, first.height];
     for (layer, exposure) in layers.enumerate() {
         let actual = [exposure.image.width, exposure.image.height];
         if actual != expected {
-            return Err(OutputError::ExposureSizeMismatch {
+            return Err(OutputRequestError::ExposureSizeMismatch {
                 layer,
                 expected,
                 actual,
@@ -39,7 +42,7 @@ pub fn validate_exposure_layers<'a>(
         }
         crate::output::validate_rgb_image(exposure.image)?;
         if !exposure.weight.is_finite() || exposure.weight < 0.0 {
-            return Err(OutputError::InvalidExposureWeight { layer });
+            return Err(OutputRequestError::InvalidExposureWeight { layer });
         }
     }
     Ok(first)

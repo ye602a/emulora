@@ -21,20 +21,6 @@ pub struct DisplayRegion {
 /// happen after submitted work has run, but never returns a successful output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OutputError {
-    #[error("multiple exposure requires at least one image layer")]
-    EmptyExposureLayers,
-    #[error("exposure layer {layer} has dimensions {actual:?}, expected {expected:?}")]
-    ExposureSizeMismatch {
-        layer: usize,
-        expected: [u32; 2],
-        actual: [u32; 2],
-    },
-    #[error("exposure layer {layer} weight must be finite and nonnegative")]
-    InvalidExposureWeight { layer: usize },
-    #[error("use the color-space-aware resident API for this output recipe")]
-    OutputColorSpaceRequired,
-    #[error("ACES2065-1 output is linear and cannot enable CCTF encoding")]
-    LinearOnlyOutput,
     #[error("negative bleach bypass requires a calibrated colour negative on CPU or Vulkan")]
     UnsupportedNegativeBleach,
     #[error("negative hue requires a prepared spectral colour print on CPU or Vulkan")]
@@ -71,6 +57,39 @@ pub enum OutputError {
     ChannelCountOverflow,
     #[error("a reduction block is too wide for the retained RGB16 row accumulator")]
     ReductionAccumulatorOverflow,
+}
+
+/// Errors for the new color-aware and multiple-exposure entry points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum OutputRequestError {
+    #[error("multiple exposure requires at least one image layer")]
+    EmptyExposureLayers,
+    #[error("exposure layer {layer} has dimensions {actual:?}, expected {expected:?}")]
+    ExposureSizeMismatch {
+        layer: usize,
+        expected: [u32; 2],
+        actual: [u32; 2],
+    },
+    #[error("exposure layer {layer} weight must be finite and nonnegative")]
+    InvalidExposureWeight { layer: usize },
+    #[error("ACES2065-1 output is linear and cannot enable CCTF encoding")]
+    LinearOnlyOutput,
+    #[error(transparent)]
+    Render(#[from] OutputError),
+}
+
+impl OutputRequestError {
+    /// ACES2065-1 represents scene-linear AP0 samples.
+    pub fn check_color_output(
+        space: emulora_math::colorspace::RgbColorSpace,
+        encoded: bool,
+    ) -> Result<(), Self> {
+        if encoded && space == emulora_math::colorspace::RgbColorSpace::Aces2065 {
+            return Err(Self::LinearOnlyOutput);
+        }
+        Ok(())
+    }
 }
 
 /// Interleaved R, G, B 16-bit codes, with exactly width * height * 3 samples.
