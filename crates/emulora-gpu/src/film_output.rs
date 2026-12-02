@@ -14,7 +14,50 @@ struct OutputReadback {
     mapping: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
+/// Observations from one successful RGB16 request, excluding the final
+/// RGB16 transfer. Internal bytes count mapped payloads, not GPU copies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rgb16Execution {
+    pub tiled: bool,
+    pub wide_iir_carry: bool,
+    pub internal_cpu_readback_bytes: u64,
+    pub internal_cpu_density_readback_bytes: u64,
+}
+
 impl WgpuBackend {
+    /// Cap the allocations used by the tiled wide-grain density pages and
+    /// carry workspace. Going over budget returns the existing device-limit
+    /// error and never selects a narrower filter.
+    pub fn configure_density_workspace_budget_bytes(&mut self, bytes: u64) {
+        self.density_workspace_budget = bytes;
+    }
+
+    pub fn plans_tiled_rgb16(
+        &self,
+        canvas: [u32; 2],
+        highlight_boost: bool,
+        region: Option<DisplayRegion>,
+    ) -> bool {
+        region.is_none()
+            && tiled::should_tile(
+                canvas,
+                highlight_boost,
+                &self.device.limits(),
+                self.tiled_export,
+            )
+    }
+
+    pub fn run_film_chain_rgb16_reported(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+    ) -> Result<(Rgb16Image, Rgb16Execution), OutputRequestError> {
+        OutputRequestError::check_color_output(space, p.output_cctf_encoding)?;
+        Ok(self.read_film_rgb16_reported(p, space, options, region)?)
+    }
+
     pub fn run_film_chain_with_options(
         &self,
         p: &crate::FilmChainParams<'_>,
@@ -136,10 +179,22 @@ impl WgpuBackend {
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
     ) -> Result<Rgb16Image, OutputError> {
-        if region.is_none() && tiled::should_tile(p, &self.device.limits(), self.tiled_export) {
+        self.read_film_rgb16_reported(p, space, options, region)
+            .map(|(image, _)| image)
+    }
+
+    fn read_film_rgb16_reported(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+    ) -> Result<(Rgb16Image, Rgb16Execution), OutputError> {
+        if self.plans_tiled_rgb16(tiled::canvas(p), p.highlight_boost.is_some(), region) {
             return self.tiled_rgb16(p, space, options);
         }
-        self.read_rgb16_input(FilmInput::Single(p), space, options, region)
+        let image = self.read_rgb16_input(FilmInput::Single(p), space, options, region)?;
+        Ok((image, Rgb16Execution::default()))
     }
 
     pub(super) fn read_rgb16_input(
@@ -259,6 +314,8 @@ impl WgpuBackend {
             options,
             region,
             |_, encoder, output| {
+                let bytes = &tile.workspace.internal_readback_bytes;
+                bytes.set(bytes.get() + output.buffer.size());
                 if tile.stage == TileStage::Density {
                     let count = &tile.workspace.density_readback_bytes;
                     count.set(count.get() + output.buffer.size());
@@ -322,6 +379,8 @@ impl WgpuBackend {
         let readback =
             self.stage_output_readback_in_workspace(&mut encoder, source, Some(workspace));
         self.submit_tile(encoder, options)?;
+        let bytes = &workspace.internal_readback_bytes;
+        bytes.set(bytes.get() + source.size());
         let data =
             self.read_completed_output(&readback, |bytes| bytemuck::cast_slice(bytes).to_vec())?;
         options.check_cancelled()?;

@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use eframe::egui;
+use emulora_core::host::{FrameOutput, FrameSource, RenderSession, Sink};
 use emulora_core::params::RuntimeParams;
 use emulora_core::pipeline::{ExposureLayer, Pipeline};
 use emulora_core::profile;
-use emulora_gpu::ComputeBackend;
 use emulora_math::colorspace::{RgbColorSpace, XYZ_TO_SRGB_F64, mat3_mul, mat3_product_f64};
 use emulora_math::image::ImageBuf;
 use emulora_math::precision::{TransferFunction, from_f32, srgb_encode, to_f32};
@@ -60,7 +60,7 @@ fn main() -> eframe::Result<()> {
         "Emulora",
         options,
         Box::new(|_| {
-            let backend = Arc::from(emulora_gpu::select_backend());
+            let backend = Arc::new(RenderSession::standalone());
             Ok(Box::new(App::new(backend, initial_image)))
         }),
     )
@@ -160,7 +160,7 @@ struct ProfileEntry {
 }
 
 struct App {
-    backend: Arc<dyn ComputeBackend>,
+    backend: Arc<RenderSession>,
     backend_notice: Option<&'static str>,
     data_dir: PathBuf,
     /// Profiles where `info.support == "film"`.
@@ -243,6 +243,7 @@ struct SecondExposure {
 }
 
 struct RenderResult {
+    receipt: emulora_core::host::RenderReceipt,
     output: ImageBuf,
     color: PhotoColor,
     preview: PreviewTextureData,
@@ -273,7 +274,7 @@ struct ExportJob {
 }
 
 impl App {
-    fn new(backend: Arc<dyn ComputeBackend>, initial_image: Option<PathBuf>) -> Self {
+    fn new(backend: Arc<RenderSession>, initial_image: Option<PathBuf>) -> Self {
         let data_dir = pick_data_dir();
         let (films, papers) = scan_profiles(&data_dir);
         let film_name = pick_default_stock(&films, "kodak_gold_200");
@@ -514,8 +515,8 @@ impl App {
                     let scale_ms = t_scale.elapsed().as_secs_f32() * 1000.0;
                     let t = Instant::now();
                     let primary = scaled_image.as_ref().unwrap_or(&image);
-                    let output = if let Some((image, weight)) = &second {
-                        let layers = [
+                    let layers = second.as_ref().map(|(image, weight)| {
+                        [
                             ExposureLayer {
                                 image: primary,
                                 weight: 1.0 - weight,
@@ -524,18 +525,19 @@ impl App {
                                 image: scaled_second.as_ref().unwrap_or(image),
                                 weight: *weight,
                             },
-                        ];
-                        pipeline
-                            .try_process_multiple_exposures(
-                                &layers,
-                                backend.as_ref(),
-                                Default::default(),
-                            )
-                            .map_err(|e| e.to_string())?
-                    } else {
-                        pipeline
-                            .try_process_borrowed(primary, backend.as_ref())
-                            .map_err(|e| e.to_string())?
+                        ]
+                    });
+                    let source = layers
+                        .as_ref()
+                        .map_or(FrameSource::Single(primary), |layers| {
+                            FrameSource::Exposures(layers)
+                        });
+                    let (output, receipt) = backend
+                        .plan(&pipeline, source, Sink::Float, Default::default())
+                        .and_then(|plan| plan.render())
+                        .map_err(|e| e.to_string())?;
+                    let FrameOutput::Float(output) = output else {
+                        unreachable!("float sink")
                     };
                     let render_ms = t.elapsed().as_secs_f32() * 1000.0;
                     let t_preview = Instant::now();
@@ -549,6 +551,7 @@ impl App {
                     let worker_total_ms = t_total.elapsed().as_secs_f32() * 1000.0;
                     Ok(RenderResult {
                         output,
+                        receipt,
                         color,
                         preview,
                         input_clone_ms,
@@ -690,10 +693,14 @@ impl App {
                 self.last_worker_total_ms = r.worker_total_ms;
                 self.output_tex = Some(make_texture(ctx, r.preview));
                 self.status = format!(
-                    "Rendered {} × {} ({:.1} MP)",
+                    "Rendered {} × {} ({:.1} MP) · {}",
                     r.output.width,
                     r.output.height,
-                    r.output.pixel_count() as f64 / 1e6
+                    r.output.pixel_count() as f64 / 1e6,
+                    match r.receipt.executed.backend {
+                        emulora_core::host::BackendId::Gpu { api, .. } => format!("{api:?}"),
+                        _ => String::from("CPU"),
+                    }
                 );
                 self.output_image = Some((r.output, r.color));
             }
@@ -1726,7 +1733,7 @@ impl App {
             "worker total:  {:>6.1} ms",
             self.last_worker_total_ms
         ));
-        ui.monospace(format!("backend: {}", self.backend.name()));
+        ui.monospace(format!("backend: {}", self.backend.backend().name()));
         ui.label(egui::RichText::new(&self.status).small());
     }
 }
@@ -2453,8 +2460,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_window_device_renders_in_the_gui_worker() {
+        let Some(host) = emulora_gpu::wgpu_backend::WgpuBackend::new() else {
+            assert!(
+                std::env::var_os("EMULORA_REQUIRE_GPU").is_none(),
+                "Vulkan required"
+            );
+            return;
+        };
+        let (device, queue) = host.compute_device();
+        let session =
+            gpu_integration::attach_film_device(device, queue, Arc::new(std::sync::Mutex::new(())))
+                .unwrap();
+        let gpu = session.backend().wgpu_backend().unwrap();
+        assert_eq!(gpu.compute_device(), (device, queue));
+        let mut app = App::new(Arc::new(session), None);
+        app.data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        app.image = Some(Arc::new(ImageBuf::from_data(
+            31,
+            23,
+            vec![emulora_math::precision::from_f32(0.18); 31 * 23 * 3],
+        )));
+        app.params.camera.auto_exposure = false;
+        app.params.film_render.grain.active = false;
+        let ctx = egui::Context::default();
+        app.dispatch_render(&ctx);
+        app.render_job
+            .as_mut()
+            .unwrap()
+            .handle
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+        app.poll_render_job(&ctx);
+        let (image, _) = app.output_image.as_ref().expect(&app.status);
+        assert_eq!((image.width, image.height), (31, 23));
+        assert!(image.data.iter().all(|value| value.is_finite()));
+        assert!(app.status.ends_with("Vulkan"), "{}", app.status);
+    }
+
+    #[test]
     fn paper_grade_picker_follows_the_active_print_stock() {
-        let mut app = App::new(Arc::new(emulora_gpu::cpu_backend::CpuBackend), None);
+        let mut app = App::new(Arc::new(RenderSession::cpu()), None);
         let ctx = egui::Context::default();
         for (scan, paper, visible) in [
             (false, "ilford_multigrade_iv_rc", true),
@@ -2477,7 +2525,7 @@ mod tests {
     #[test]
     fn successive_photo_inputs_set_their_own_linear_primaries() {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(Arc::new(emulora_gpu::cpu_backend::CpuBackend), None);
+        let mut app = App::new(Arc::new(RenderSession::cpu()), None);
         let rgb = image::RgbImage::from_pixel(16, 16, image::Rgb([128u8; 3]));
         for (name, space, expected) in [
             ("照片.JPG", "sRGB", 0.21586),
@@ -2512,7 +2560,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut app = App::new(Arc::new(emulora_gpu::cpu_backend::CpuBackend), None);
+        let mut app = App::new(Arc::new(RenderSession::cpu()), None);
         let ctx = egui::Context::default();
         let finish_render = |app: &mut App| {
             app.render_job
@@ -2572,7 +2620,7 @@ mod tests {
 
     #[test]
     fn print_controls_follow_preview_route() {
-        let mut app = App::new(Arc::new(emulora_gpu::cpu_backend::CpuBackend), None);
+        let mut app = App::new(Arc::new(RenderSession::cpu()), None);
         let ctx = egui::Context::default();
         for (scan_film, stock, filtered, paper) in [
             (true, "kodak_doublex", true, "kodak_portra_endura"),

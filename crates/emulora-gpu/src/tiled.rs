@@ -110,14 +110,13 @@ pub(super) fn plane_fits([w, h]: [u32; 2], limits: &wgpu::Limits, boost: bool) -
 }
 
 pub(super) fn should_tile(
-    p: &FilmChainParams<'_>,
+    size: [u32; 2],
+    highlight_boost: bool,
     limits: &wgpu::Limits,
     config: TiledExportConfig,
 ) -> bool {
-    let size = canvas(p);
     let pixels = u64::from(size[0]) * u64::from(size[1]);
-    pixels > config.soft_plane_limit_bytes / 12
-        || !plane_fits(size, limits, p.highlight_boost.is_some())
+    pixels > config.soft_plane_limit_bytes / 12 || !plane_fits(size, limits, highlight_boost)
 }
 
 pub(super) fn read_source(p: &FilmChainParams<'_>, eval: Rect) -> Vec<f32> {
@@ -147,6 +146,7 @@ pub(super) fn read_source(p: &FilmChainParams<'_>, eval: Rect) -> Vec<f32> {
 #[derive(Default)]
 pub(super) struct TileWorkspace {
     pub(super) density_readback_bytes: Cell<u64>,
+    pub(super) internal_readback_bytes: Cell<u64>,
     buffers: RefCell<std::collections::HashMap<&'static str, wgpu::Buffer>>,
     constants: RefCell<std::collections::HashMap<&'static str, wgpu::Buffer>>,
 }
@@ -540,7 +540,7 @@ impl WgpuBackend {
         p: &FilmChainParams<'_>,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
-    ) -> Result<Rgb16Image, OutputError> {
+    ) -> Result<(Rgb16Image, Rgb16Execution), OutputError> {
         options.check_cancelled()?;
         crate::output::validate_rgb_image(p.image)?;
         let size = canvas(p);
@@ -699,15 +699,24 @@ impl WgpuBackend {
         tracing::debug!(
             target: "emulora_gpu::tiled_export::readback",
             internal_cpu_density_readback_bytes = workspace.density_readback_bytes.get(),
+            internal_cpu_readback_bytes = workspace.internal_readback_bytes.get(),
             wide_iir_carry = density.is_some(),
             core_side = side,
             output_rgb16_bytes = channels as u64 * 2,
         );
-        Ok(Rgb16Image {
-            width: size[0],
-            height: size[1],
-            data,
-        })
+        Ok((
+            Rgb16Image {
+                width: size[0],
+                height: size[1],
+                data,
+            },
+            Rgb16Execution {
+                tiled: true,
+                wide_iir_carry: density.is_some(),
+                internal_cpu_readback_bytes: workspace.internal_readback_bytes.get(),
+                internal_cpu_density_readback_bytes: workspace.density_readback_bytes.get(),
+            },
+        ))
     }
 }
 

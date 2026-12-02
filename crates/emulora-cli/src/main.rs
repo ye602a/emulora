@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use emulora_core::host::{FrameOutput, FrameSource, RenderSession, Sink};
 use emulora_core::params::RuntimeParams;
 use emulora_core::pipeline::{ExposureLayer, Pipeline};
 use emulora_core::profile;
@@ -235,8 +236,8 @@ fn cmd_process(
     );
 
     // Select backend
-    let backend = emulora_gpu::select_backend();
-    eprintln!("Backend: {}", backend.name());
+    let session = RenderSession::standalone();
+    eprintln!("Backend: {}", session.backend().name());
 
     // Calibrate the spectral method selected by this recipe.
     let t = Instant::now();
@@ -244,14 +245,16 @@ fn cmd_process(
         .map_err(anyhow::Error::msg)
         .context("initializing spectral photo pipeline")?;
     let process_borrowed = || -> Result<ImageBuf> {
-        Ok(match &layers {
-            Some(layers) => pipeline.try_process_multiple_exposures(
-                layers,
-                backend.as_ref(),
-                Default::default(),
-            )?,
-            None => pipeline.try_process_borrowed(&image, backend.as_ref())?,
-        })
+        let source = layers
+            .as_deref()
+            .map_or(FrameSource::Single(&image), FrameSource::Exposures);
+        let (output, _) = session
+            .plan(&pipeline, source, Sink::Float, Default::default())?
+            .render()?;
+        let FrameOutput::Float(image) = output else {
+            unreachable!("float sink")
+        };
+        Ok(image)
     };
     let diagnostic = if latitude {
         if layers.is_some() {
@@ -260,7 +263,7 @@ fn cmd_process(
             );
         }
         let medium = pipeline
-            .measure_latitude(backend.as_ref())
+            .measure_latitude(session.backend())
             .map_err(anyhow::Error::msg)?;
         let placement = medium
             .place_scene(&image, &pipeline.params)
@@ -287,11 +290,7 @@ fn cmd_process(
         }
         last
     } else {
-        let r = if layers.is_some() {
-            process_borrowed()?
-        } else {
-            pipeline.try_process(image, backend.as_ref())?
-        };
+        let r = process_borrowed()?;
         eprintln!("Pipeline: {} ms", t.elapsed().as_millis());
         r
     };

@@ -1,0 +1,17 @@
+[package]
+name = "emulora-ofx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+emulora-core.workspace = true
+emulora-gpu.workspace = true
+emulora-math.workspace = true

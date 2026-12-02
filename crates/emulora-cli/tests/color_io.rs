@@ -105,6 +105,72 @@ fn cli_embeds_color_profiles_in_png_jpeg_and_rgb16_tiff() {
 }
 
 #[test]
+fn cli_shared_facade_preserves_vulkan_rgb16_tiff_codes() {
+    use emulora_core::{params::RuntimeParams, pipeline::Pipeline, profile::load_profile_by_name};
+
+    let Some(gpu) = emulora_gpu::wgpu_backend::WgpuBackend::new() else {
+        assert!(
+            std::env::var_os("EMULORA_REQUIRE_GPU").is_none(),
+            "Vulkan required"
+        );
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let input = scratch.path().join("源图.png");
+    let output = scratch.path().join("成片.tiff");
+    let recipe = scratch.path().join("settings.json");
+    let gradient = image::RgbImage::from_fn(23, 17, |x, y| {
+        image::Rgb([
+            (5 * x + 23) as u8,
+            (8 * y + 31) as u8,
+            (4 * x + 5 * y) as u8,
+        ])
+    });
+    gradient.save(&input).unwrap();
+    let params = json!({
+        "camera": {"auto_exposure": false},
+        "film_render": {"grain": {"active": false}},
+        "io": {"output_color_space": "Display P3", "output_cctf_encoding": true}
+    });
+    std::fs::write(&recipe, params.to_string()).unwrap();
+    let run = render_command(&input, &output, &recipe)
+        .env("EMULORA_BACKEND", "wgpu")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && stderr.contains("Backend: wgpu (GPU)"),
+        "{stderr}"
+    );
+
+    let mut params: RuntimeParams = serde_json::from_value(params).unwrap();
+    let photo = load_photo(&input).unwrap();
+    params.io.input_color_space = photo.primaries.color_space().unwrap().name().into();
+    params.io.input_cctf_decoding = false;
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let film = Pipeline::new_with_spectral(
+        load_profile_by_name(&data, "kodak_portra_400").unwrap(),
+        load_profile_by_name(&data, "kodak_portra_endura").unwrap(),
+        params,
+        &data,
+    )
+    .unwrap();
+    let old = film.try_process_borrowed(&photo.pixels, &gpu).unwrap();
+    let expected: Vec<u16> = old
+        .data
+        .iter()
+        .map(|v| (v.clamp(0.0, 1.0) * 65535.0).round_ties_even() as u16)
+        .collect();
+    let file = std::io::BufReader::new(std::fs::File::open(&output).unwrap());
+    let mut decoder = tiff::decoder::Decoder::new(file).unwrap();
+    assert_eq!(decoder.colortype().unwrap(), tiff::ColorType::RGB(16));
+    let tiff::decoder::DecodingResult::U16(samples) = decoder.read_image().unwrap() else {
+        panic!("expected RGB16");
+    };
+    assert_eq!(samples, expected);
+}
+
+#[test]
 fn linear_wide_export_keeps_linear_icc_and_aces_refuses_encoding() {
     let scratch = tempfile::tempdir().unwrap();
     let input = scratch.path().join("sample.png");

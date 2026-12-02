@@ -4,6 +4,7 @@ pub mod color_reference;
 pub mod data;
 pub mod enlarger;
 pub mod gamut_compression;
+pub mod host;
 pub mod input_gamut;
 pub mod latitude;
 pub mod lut_bake;

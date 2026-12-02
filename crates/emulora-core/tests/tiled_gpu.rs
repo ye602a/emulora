@@ -254,6 +254,7 @@ const READBACK: &str = "emulora_gpu::tiled_export::readback";
 
 #[derive(Debug, Default)]
 struct Readback {
+    internal_bytes: Option<u64>,
     density_bytes: Option<u64>,
     output_bytes: Option<u64>,
     core_side: Option<u32>,
@@ -264,6 +265,7 @@ impl Visit for Readback {
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
     fn record_u64(&mut self, field: &Field, value: u64) {
         match field.name() {
+            "internal_cpu_readback_bytes" => self.internal_bytes = Some(value),
             "internal_cpu_density_readback_bytes" => self.density_bytes = Some(value),
             "output_rgb16_bytes" => self.output_bytes = Some(value),
             "core_side" => self.core_side = Some(value.try_into().unwrap()),
@@ -297,8 +299,9 @@ impl TileProgress {
         assert_eq!(readback.density_bytes, Some(0));
         assert_eq!(readback.output_bytes, Some(image.data.len() as u64 * 2));
         println!(
-            "route=tiled wide_iir_carry={wide} iir_batches={batches} internal_cpu_density_readback_bytes={} output_rgb16_bytes={}",
+            "route=tiled wide_iir_carry={wide} iir_batches={batches} internal_cpu_density_readback_bytes={} internal_cpu_readback_bytes={} output_rgb16_bytes={}",
             readback.density_bytes.unwrap(),
+            readback.internal_bytes.unwrap(),
             readback.output_bytes.unwrap(),
         );
         readback.core_side.unwrap()

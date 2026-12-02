@@ -25,6 +25,16 @@ impl Pipeline {
         backend: &dyn ComputeBackend,
         options: FilmRenderOptions<'_>,
     ) -> Result<ImageBuf, OutputRequestError> {
+        self.process_multiple_exposures_reported(layers, backend, options)
+            .map(|(image, _)| image)
+    }
+
+    pub(crate) fn process_multiple_exposures_reported(
+        &self,
+        layers: &[ExposureLayer<'_>],
+        backend: &dyn ComputeBackend,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<(ImageBuf, bool), OutputRequestError> {
         options.check_cancelled()?;
         let space = scanning::output_space(&self.params.io.output_color_space);
         OutputRequestError::check_color_output(space, self.params.io.output_cctf_encoding)?;
@@ -99,11 +109,12 @@ impl Pipeline {
                 .transpose()?
                 .flatten();
             if let Some(out) = out {
-                return Ok(if backend.resident_chain_applies_post_scan() {
+                let output = if backend.resident_chain_applies_post_scan() {
                     out
                 } else {
                     self.apply_post_scan(out)
-                });
+                };
+                return Ok((output, true));
             }
         }
         if border.is_some() {
@@ -141,8 +152,8 @@ impl Pipeline {
         let raw = combined.unwrap_or_else(|| ImageBuf::new(width, height));
         let log_raw = filming::linear_to_log_exposure(raw);
         let result =
-            self.finish_log_exposure(&log_raw, backend, &color_ref, stage_timings_enabled());
+            self.finish_log_exposure(&log_raw, backend, &color_ref, stage_timings_enabled(), None);
         options.check_cancelled()?;
-        Ok(result)
+        Ok((result, false))
     }
 }

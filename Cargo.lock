@@ -1190,6 +1190,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "emulora-ofx"
+version = "0.3.0"
+dependencies = [
+ "emulora-core",
+ "emulora-gpu",
+ "emulora-math",
+]
+
+[[package]]
 name = "emulora-photo-input"
 version = "0.3.0"
 dependencies = [
