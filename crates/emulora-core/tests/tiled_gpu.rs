@@ -1,7 +1,7 @@
 //! Same-device, full-chain comparisons across independent output tile grids.
 use std::path::Path;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -19,7 +19,11 @@ use emulora_gpu::{
     wgpu_backend::{GrainReference, TiledExportConfig, WgpuBackend},
 };
 use emulora_math::{colorspace::RgbColorSpace, image::ImageBuf, precision::from_f32};
-use tracing::{Event, Metadata, Subscriber, span};
+use tracing::{
+    Event, Metadata, Subscriber,
+    field::{Field, Visit},
+    span,
+};
 
 fn backend() -> Option<WgpuBackend> {
     let backend = WgpuBackend::new();
@@ -211,7 +215,7 @@ fn paper_and_slide_match_with_finite_halos_and_exact_wide_iir() {
                 across_tenth_mm: 420,
             },
             RollAxis::Vertical,
-            false,
+            true,
         ),
     ] {
         gpu.configure_grain_reference(Some(GrainReference::new(
@@ -237,8 +241,38 @@ fn paper_and_slide_match_with_finite_halos_and_exact_wide_iir() {
         let reference = render(&gpu, &recipe, &photo, Default::default()).unwrap();
         for side in [83, 137] {
             configure(&mut gpu, true, side);
-            let actual = render(&gpu, &recipe, &photo, Default::default()).unwrap();
-            compare(&reference, &actual, side);
+            let (actual, progress) = render_traced(&gpu, &recipe, &photo, Default::default(), None);
+            let actual = actual.unwrap();
+            compare(&reference, &actual, progress.check_readback(wide, &actual));
+        }
+    }
+}
+
+const OUTPUT_CORE: &str = "emulora_gpu::tiled_export::output_core";
+const IIR_BATCH: &str = "emulora_gpu::tiled_export::iir_batch";
+const READBACK: &str = "emulora_gpu::tiled_export::readback";
+
+#[derive(Debug, Default)]
+struct Readback {
+    density_bytes: Option<u64>,
+    output_bytes: Option<u64>,
+    core_side: Option<u32>,
+    wide: Option<bool>,
+}
+
+impl Visit for Readback {
+    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "internal_cpu_density_readback_bytes" => self.density_bytes = Some(value),
+            "output_rgb16_bytes" => self.output_bytes = Some(value),
+            "core_side" => self.core_side = Some(value.try_into().unwrap()),
+            _ => {}
+        }
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "wide_iir_carry" {
+            self.wide = Some(value);
         }
     }
 }
@@ -246,17 +280,39 @@ fn paper_and_slide_match_with_finite_halos_and_exact_wide_iir() {
 #[derive(Default)]
 struct TileProgress {
     completed: AtomicUsize,
+    iir_batches: AtomicUsize,
+    readback: Mutex<Option<Readback>>,
     cancel: AtomicBool,
 }
 
-struct CancelAfterFirstTile {
-    progress: Arc<TileProgress>,
-    thread: std::thread::ThreadId,
+impl TileProgress {
+    fn check_readback(&self, wide: bool, image: &Rgb16Image) -> u32 {
+        let locked = self.readback.lock().unwrap();
+        let readback = locked
+            .as_ref()
+            .expect("forced tiled route emitted no readback record");
+        let batches = self.iir_batches.load(Ordering::Relaxed);
+        assert_eq!(readback.wide, Some(wide));
+        assert_eq!(batches > 0, wide);
+        assert_eq!(readback.density_bytes, Some(0));
+        assert_eq!(readback.output_bytes, Some(image.data.len() as u64 * 2));
+        println!(
+            "route=tiled wide_iir_carry={wide} iir_batches={batches} internal_cpu_density_readback_bytes={} output_rgb16_bytes={}",
+            readback.density_bytes.unwrap(),
+            readback.output_bytes.unwrap(),
+        );
+        readback.core_side.unwrap()
+    }
 }
 
-impl Subscriber for CancelAfterFirstTile {
+struct TileObserver {
+    progress: Arc<TileProgress>,
+    cancel_at: Option<&'static str>,
+}
+
+impl Subscriber for TileObserver {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.target() == "emulora_gpu::tiled_export::output_core"
+        matches!(metadata.target(), OUTPUT_CORE | IIR_BATCH | READBACK)
     }
 
     fn max_level_hint(&self) -> Option<tracing::metadata::LevelFilter> {
@@ -272,11 +328,54 @@ impl Subscriber for CancelAfterFirstTile {
     fn exit(&self, _: &span::Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        if self.enabled(event.metadata()) && std::thread::current().id() == self.thread {
-            self.progress.completed.fetch_add(1, Ordering::Relaxed);
+        let target = event.metadata().target();
+        match target {
+            OUTPUT_CORE => {
+                self.progress.completed.fetch_add(1, Ordering::Relaxed);
+            }
+            IIR_BATCH => {
+                self.progress.iir_batches.fetch_add(1, Ordering::Relaxed);
+            }
+            READBACK => {
+                let mut readback = Readback::default();
+                event.record(&mut readback);
+                let mut previous = self.progress.readback.lock().unwrap();
+                assert!(previous.replace(readback).is_none());
+            }
+            _ => {}
+        }
+        if self.cancel_at == Some(target) {
             self.progress.cancel.store(true, Ordering::Release);
         }
     }
+}
+
+fn render_traced(
+    gpu: &WgpuBackend,
+    recipe: &Pipeline,
+    photo: &ImageBuf,
+    options: FilmRenderOptions<'_>,
+    cancel_at: Option<&'static str>,
+) -> (Result<Rgb16Image, OutputRequestError>, Arc<TileProgress>) {
+    let progress = Arc::new(TileProgress::default());
+    let result = tracing::subscriber::with_default(
+        TileObserver {
+            progress: progress.clone(),
+            cancel_at,
+        },
+        || {
+            render(
+                gpu,
+                recipe,
+                photo,
+                FilmRenderOptions {
+                    cancellation: cancel_at.map(|_| &progress.cancel).or(options.cancellation),
+                    ..options
+                },
+            )
+        },
+    );
+    (result, progress)
 }
 
 #[test]
@@ -305,21 +404,7 @@ fn tiled_export_bypasses_existing_negative_and_cancels_between_cores() {
     render(&gpu, &recipe, &photo, cold).unwrap();
     assert_eq!(gpu.negative_cache_stats(), before);
 
-    let progress = Arc::new(TileProgress::default());
-    tracing::subscriber::set_global_default(CancelAfterFirstTile {
-        progress: progress.clone(),
-        thread: std::thread::current().id(),
-    })
-    .unwrap();
-    let result = render(
-        &gpu,
-        &recipe,
-        &photo,
-        FilmRenderOptions {
-            cancellation: Some(&progress.cancel),
-            ..options
-        },
-    );
+    let (result, progress) = render_traced(&gpu, &recipe, &photo, options, Some(OUTPUT_CORE));
     assert!(
         matches!(
             result,
@@ -338,4 +423,54 @@ fn tiled_export_bypasses_existing_negative_and_cancels_between_cores() {
     let recovered = gpu.negative_cache_stats();
     assert_eq!(recovered.hits, before.hits + 1);
     assert_eq!(recovered.stores, before.stores);
+}
+
+#[test]
+fn wide_iir_cancellation_discards_pages_and_same_device_recovers() {
+    let Some(mut gpu) = backend() else { return };
+    let photo = fixture(214, 171);
+    let recipe = pipeline(false, GateFormat::FullFrame36, RollAxis::Horizontal, true);
+    let options = FilmRenderOptions::default();
+    configure(&mut gpu, false, 1024);
+    let whole = render(&gpu, &recipe, &photo, options).unwrap();
+    configure(&mut gpu, true, 71);
+    let (aborted, progress) = render_traced(&gpu, &recipe, &photo, options, Some(IIR_BATCH));
+    assert!(matches!(
+        aborted,
+        Err(OutputRequestError::Render(OutputError::Cancelled))
+    ));
+    assert_eq!(progress.iir_batches.load(Ordering::Acquire), 1);
+    assert_eq!(progress.completed.load(Ordering::Acquire), 0);
+    assert!(progress.readback.lock().unwrap().is_none());
+    let (done, progress) = render_traced(&gpu, &recipe, &photo, options, None);
+    let done = done.unwrap();
+    compare(&whole, &done, progress.check_readback(true, &done));
+}
+
+#[test]
+#[ignore = "12 MP hardware qualification; run explicitly on Vulkan"]
+fn wide_iir_12mp_has_no_density_readback() {
+    let mut gpu = backend().expect("explicit hardware qualification requires Vulkan");
+    let info = gpu.compute_device().0.adapter_info();
+    println!(
+        "Vulkan adapter: {} ({:?}), driver {} {}",
+        info.name, info.device_type, info.driver, info.driver_info
+    );
+    let photo = fixture(4001, 2999);
+    let mut recipe = pipeline(false, GateFormat::FullFrame36, RollAxis::Horizontal, true);
+    // This fixture isolates wide multilayer grain on a 12 MP output canvas.
+    recipe.params.border_135 = None;
+    recipe.params.camera.diffusion_filter.active = false;
+    recipe.params.enlarger.diffusion_filter.active = false;
+    recipe.params.film_render.halation.active = false;
+    configure(&mut gpu, false, 1024);
+    let t = std::time::Instant::now();
+    let reference = render(&gpu, &recipe, &photo, Default::default()).unwrap();
+    println!("route=whole elapsed_ms={}", t.elapsed().as_millis());
+    configure(&mut gpu, true, 768);
+    let t = std::time::Instant::now();
+    let (actual, progress) = render_traced(&gpu, &recipe, &photo, Default::default(), None);
+    println!("route=tiled elapsed_ms={}", t.elapsed().as_millis());
+    let actual = actual.unwrap();
+    compare(&reference, &actual, progress.check_readback(true, &actual));
 }

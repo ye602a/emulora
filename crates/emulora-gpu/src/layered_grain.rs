@@ -2,6 +2,7 @@
 //! GPU. Only small curves/parameters cross the CPU boundary, never image data.
 use super::grain_iir::{self, GrainJob};
 use super::*;
+use tiled_pages::GpuPages;
 use wgpu::util::DeviceExt;
 
 /// The effective blur radii used both for capability checks and dispatch.
@@ -115,7 +116,6 @@ enum Step<'a> {
         constants: &'a [f32],
         a: Plane,
         b: Plane,
-        output_a: bool,
     },
     Blur {
         sigmas: [f32; 3],
@@ -129,40 +129,31 @@ fn steps(gp: &crate::GrainGpuParams) -> Vec<Step<'_>> {
     let g = gp.layers.as_ref().expect("layered grain parameters");
     let plan = GrainBlurPlan::new(gp).unwrap();
     let mut steps = Vec::new();
-    let pixel = |op, layer, values, constants, a, b, output_a| Step::Pixel {
+    let pixel = |op, layer, values, constants, a, b| Step::Pixel {
         op,
         layer,
         values,
         constants,
         a,
         b,
-        output_a,
     };
     if g.output_sampling.is_some() {
-        steps.push(pixel(7, 0, [0.; 4], &[0.], Density, Baseline, false));
+        steps.push(pixel(7, 0, [0.; 4], &[0.], Density, Baseline));
     }
     let values = [0.0, 0.0, 0.0, gp.monochrome as u32 as f32];
     if let Some(dye) = plan.dye {
         for (layer, sigmas) in dye.into_iter().enumerate() {
-            steps.push(pixel(
-                1,
-                layer as u32,
-                values,
-                &g.packed,
-                Density,
-                Noise,
-                false,
-            ));
+            steps.push(pixel(1, layer as u32, values, &g.packed, Density, Noise));
             steps.push(Step::Blur {
                 sigmas,
                 image: Noise,
                 mid: Scratch,
             });
-            steps.push(pixel(5, 0, [0.; 4], &[0.], Accumulator, Noise, true));
+            steps.push(pixel(5, 0, [0.; 4], &[0.], Accumulator, Noise));
         }
-        steps.push(pixel(7, 0, [0.; 4], &[0.], Accumulator, Density, false));
+        steps.push(pixel(7, 0, [0.; 4], &[0.], Accumulator, Density));
     } else {
-        steps.push(pixel(0, 0, values, &g.packed, Density, Noise, true));
+        steps.push(pixel(0, 0, values, &g.packed, Density, Noise));
     }
     let micro = g.micro_sigma > 0.05;
     if micro {
@@ -174,7 +165,6 @@ fn steps(gp: &crate::GrainGpuParams) -> Vec<Step<'_>> {
             &[0.],
             Density,
             Noise,
-            false,
         ));
         if let Some(sigmas) = plan.micro {
             steps.push(Step::Blur {
@@ -196,7 +186,6 @@ fn steps(gp: &crate::GrainGpuParams) -> Vec<Step<'_>> {
         &[0.],
         Density,
         Noise,
-        true,
     ));
     steps.push(Step::Blur {
         sigmas: plan.grain,
@@ -204,7 +193,7 @@ fn steps(gp: &crate::GrainGpuParams) -> Vec<Step<'_>> {
         mid: Noise,
     });
     if g.output_sampling.is_some() {
-        steps.push(pixel(8, 0, [0.; 4], &[0.], Baseline, Density, false));
+        steps.push(pixel(8, 0, [0.; 4], &[0.], Baseline, Density));
     }
     steps
 }
@@ -424,213 +413,259 @@ impl LayeredGrainState {
     }
 }
 
-struct TiledGrain<'a> {
+// A limit for this request's density pages, FIR scratch and carry. The
+// existing render tiles and coarse diffusion grids have their own workspace.
+const DENSITY_WORKSPACE_BUDGET: u64 = 1024 * 1024 * 1024;
+
+fn density_workspace_bytes(canvas: [u32; 2], planes: u64, side: u32, fir_halo: Option<u32>) -> u64 {
+    let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+    let fir_bytes = fir_halo.map_or(0, |halo| {
+        pixels(canvas.map(|v| v.min(side + 2 * halo))) * 2 * 12
+    });
+    pixels(canvas) * 12 * planes + fir_bytes + grain_iir::carry_bytes(side)
+}
+
+pub(super) struct TiledGrain<'a> {
     backend: &'a WgpuBackend,
     gp: &'a crate::GrainGpuParams,
-    canvas: [u32; 2],
     reference: GrainReference,
     options: FilmRenderOptions<'a>,
+    steps: Vec<Step<'a>>,
+    pages: [Option<GpuPages>; 5],
+    carry: wgpu::Buffer,
     workspace: tiled::TileWorkspace,
 }
 
-impl TiledGrain<'_> {
-    fn block(
-        &self,
-        rect: tiled::Rect,
-        data: &[f32],
-        encode: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer, &wgpu::Buffer) -> bool,
-    ) -> Result<Vec<f32>, OutputError> {
-        self.options.check_cancelled()?;
-        let backend = self.backend;
-        let a = self.workspace.plane(&backend.device, "grain_tile_a", rect);
-        let b = self.workspace.plane(&backend.device, "grain_tile_b", rect);
-        backend
-            .queue
-            .write_buffer(&a, 0, bytemuck::cast_slice(data));
-        let mut encoder = backend.device.create_command_encoder(&Default::default());
-        let output_a = encode(&mut encoder, &a, &b);
-        backend.read_tile_buffer(
-            encoder,
-            if output_a { &a } else { &b },
-            &self.workspace,
-            self.options,
-        )
-    }
-
-    fn point_step(
-        &self,
-        step: Step<'_>,
-        images: &mut [Option<Vec<f32>>; 5],
-        side: u32,
-    ) -> Result<(), OutputError> {
-        let Step::Pixel {
-            op,
-            layer,
-            values,
-            constants,
-            a,
-            b,
-            output_a,
-        } = step
-        else {
-            unreachable!()
-        };
-        let width = self.canvas[0];
-        let [a, b] = [a as usize, b as usize];
-        let channels = self.canvas[0] as usize * self.canvas[1] as usize * 3;
-        let output = if output_a { a } else { b };
-        images[output].get_or_insert_with(|| vec![0.0; channels]);
-        for rect in tiled::tiles(self.canvas, side) {
-            let left = images[a]
-                .as_ref()
-                .map_or_else(|| vec![0.0; rect.samples()], |data| rect.read(data, width));
-            let coordinates = tiled::coordinates(&self.backend.device, rect, width);
-            let dispatch = GrainDispatch {
-                backend: self.backend,
-                gp: self.gp,
-                size: rect.size,
-                reference: self.reference,
-                coordinates: Some(&coordinates),
-            };
-            let result = self.block(rect, &left, |encoder, first, second| {
-                if let Some(right) = &images[b] {
-                    let data = rect.read(right, width);
-                    self.backend
-                        .queue
-                        .write_buffer(second, 0, bytemuck::cast_slice(&data));
+impl<'a> TiledGrain<'a> {
+    pub(super) fn new(
+        backend: &'a WgpuBackend,
+        gp: &'a crate::GrainGpuParams,
+        canvas: [u32; 2],
+        reference: GrainReference,
+        options: FilmRenderOptions<'a>,
+    ) -> Result<Self, OutputError> {
+        let steps = steps(gp);
+        let mut used = [false; 5];
+        let mut fir_halo = None;
+        for step in &steps {
+            let (a, b) = match step {
+                Step::Pixel { a, b, .. } => (*a, *b),
+                Step::Blur { sigmas, image, mid } => {
+                    if sigmas.iter().any(|&s| s > 0.0 && s < 3.0) {
+                        let radius = sigmas.iter().copied().map(narrow_radius).max().unwrap();
+                        fir_halo = Some(fir_halo.unwrap_or(0).max(radius));
+                    }
+                    (*image, *mid)
                 }
-                encode_job(
-                    encoder,
-                    &dispatch.job(op, layer, values, constants, first, second),
-                );
-                output_a
-            })?;
-            rect.write(images[output].as_mut().unwrap(), width, &result);
+            };
+            used[a as usize] = true;
+            used[b as usize] = true;
         }
-        Ok(())
+        let halo = fir_halo.unwrap_or(0);
+        let limit = backend.device.limits();
+        let mut side = backend.tile_side(canvas, &tiled::Dependencies { halo }, false)?;
+        // Core size controls the output schedule. Avoid millions of tiny
+        // storage allocations when a caller deliberately selects a tiny core.
+        if side < 32 && tiled::plane_fits(canvas.map(|v| v.min(32 + 2 * halo)), &limit, false) {
+            side = 32;
+        }
+        let carry_bytes = grain_iir::carry_bytes(side);
+        let bytes = density_workspace_bytes(
+            canvas,
+            used.iter().filter(|&&v| v).count() as u64,
+            side,
+            fir_halo,
+        );
+        if bytes > DENSITY_WORKSPACE_BUDGET || carry_bytes > tiled::plane_limit(&limit) {
+            tracing::warn!(
+                bytes,
+                budget = DENSITY_WORKSPACE_BUDGET,
+                "tiled grain workspace exceeds its GPU budget"
+            );
+            return Err(OutputError::DeviceLimitExceeded);
+        }
+        options.check_cancelled()?;
+        let scope = backend
+            .device
+            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let pages = used.map(|used| used.then(|| GpuPages::new(&backend.device, canvas, side)));
+        let carry = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tiled_grain_iir_carry"),
+            size: carry_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        if pollster::block_on(scope.pop()).is_some() {
+            return Err(OutputError::DeviceLimitExceeded);
+        }
+        tracing::debug!(
+            bytes,
+            page_side = side,
+            "allocated GPU density pages and IIR carry"
+        );
+        Ok(Self {
+            backend,
+            gp,
+            reference,
+            options,
+            steps,
+            pages,
+            carry,
+            workspace: tiled::TileWorkspace::default(),
+        })
     }
 
-    fn blur(&self, image: &mut Vec<f32>, sigmas: [f32; 3]) -> Result<(), OutputError> {
+    pub(super) fn density(&self) -> &GpuPages {
+        self.pages[Plane::Density as usize].as_ref().unwrap()
+    }
+
+    pub(super) fn run(mut self) -> Result<GpuPages, OutputError> {
+        let steps = std::mem::take(&mut self.steps);
+        for step in steps {
+            self.options.check_cancelled()?;
+            match step {
+                Step::Pixel {
+                    op,
+                    layer,
+                    values,
+                    constants,
+                    a,
+                    b,
+                } => {
+                    let src = self.pages[a as usize].as_ref().unwrap();
+                    let dst = self.pages[b as usize].as_ref().unwrap();
+                    for ((rect, input), (_, output)) in src.iter().zip(dst.iter()) {
+                        self.options.check_cancelled()?;
+                        let coordinates =
+                            tiled::coordinates(&self.backend.device, *rect, src.canvas[0]);
+                        let dispatch = GrainDispatch {
+                            backend: self.backend,
+                            gp: self.gp,
+                            size: rect.size,
+                            reference: self.reference,
+                            coordinates: Some(&coordinates),
+                        };
+                        let mut encoder = self
+                            .backend
+                            .device
+                            .create_command_encoder(&Default::default());
+                        encode_job(
+                            &mut encoder,
+                            &dispatch.job(op, layer, values, constants, input, output),
+                        );
+                        self.backend.submit_tile(encoder, self.options)?;
+                    }
+                }
+                Step::Blur { sigmas, image, mid } => {
+                    self.blur(sigmas, image as usize, mid as usize)?
+                }
+            }
+        }
+        self.options.check_cancelled()?;
+        Ok(self.pages[Plane::Density as usize].take().unwrap())
+    }
+
+    fn blur(&mut self, sigmas: [f32; 3], image: usize, mid: usize) -> Result<(), OutputError> {
         if let Some(data) = fir_data(sigmas) {
+            let source = self.pages[image].as_ref().unwrap();
+            let target = self.pages[mid].as_ref().unwrap();
             let halo = sigmas.into_iter().map(narrow_radius).max().unwrap();
-            let deps = tiled::Dependencies { halo };
-            let side = self.backend.tile_side(self.canvas, &deps, false)?;
-            let width = self.canvas[0];
-            let mut filtered = vec![0.0; image.len()];
-            for core in tiled::tiles(self.canvas, side) {
-                let eval = core.expand(self.canvas, halo);
+            for (core, _) in target.iter() {
+                self.options.check_cancelled()?;
+                let eval = core.expand(source.canvas, halo);
+                let backend = self.backend;
+                let a = self.workspace.plane(&backend.device, "grain_fir_a", eval);
+                let b = self.workspace.plane(&backend.device, "grain_fir_b", eval);
+                let mut encoder = backend.device.create_command_encoder(&Default::default());
+                source.read(backend, &mut encoder, (&a, eval));
                 let dispatch = GrainDispatch {
-                    backend: self.backend,
+                    backend,
                     gp: self.gp,
                     size: eval.size,
                     reference: self.reference,
                     coordinates: None,
                 };
-                let input = eval.read(image, width);
-                let values = self.block(eval, &input, |encoder, a, b| {
-                    encode_job(encoder, &dispatch.job(3, 0, [0.; 4], &data, a, b));
-                    encode_job(encoder, &dispatch.job(2, 0, [0.; 4], &data, b, a));
-                    true
-                })?;
-                let region = core.relative_to(eval);
-                let local = tiled::Rect {
-                    origin: [region.crop[0], region.crop[1]],
-                    size: core.size,
-                };
-                core.write(&mut filtered, width, &local.read(&values, eval.size[0]));
+                encode_job(&mut encoder, &dispatch.job(3, 0, [0.; 4], &data, &a, &b));
+                encode_job(&mut encoder, &dispatch.job(2, 0, [0.; 4], &data, &b, &a));
+                target.write(backend, &mut encoder, (&a, eval), *core);
+                backend.submit_tile(encoder, self.options)?;
             }
-            *image = filtered;
+            self.pages.swap(image, mid);
         }
         if uses_iir(&sigmas) {
-            self.iir_axis(image, sigmas, 1)?;
-            self.iir_axis(image, sigmas, 0)?;
-        }
-        Ok(())
-    }
-
-    fn iir_axis(
-        &self,
-        image: &mut [f32],
-        sigmas: [f32; 3],
-        axis: usize,
-    ) -> Result<(), OutputError> {
-        // Horizontal dispatch owns complete rows. Vertical dispatch owns
-        // complete columns. The unchanged SPIR-V sees the physical endpoints
-        // and its usual high/low recurrence on both passes.
-        let limits = self.backend.device.limits();
-        let line_length = self.canvas[1 - axis];
-        let target_pixels =
-            u64::from(self.backend.tiled_export.max_core_side.clamp(1, 1024)).pow(2);
-        let mut lines = (target_pixels / u64::from(line_length))
-            .max(1)
-            .min(u64::from(self.canvas[axis])) as u32;
-        let mut strip = self.canvas;
-        strip[axis] = lines;
-        while !tiled::plane_fits(strip, &limits, false) {
-            if lines == 1 {
-                return Err(OutputError::DeviceLimitExceeded);
-            }
-            lines /= 2;
-            strip[axis] = lines;
-        }
-        for start in (0..self.canvas[axis]).step_by(lines as usize) {
-            let mut rect = tiled::Rect {
-                origin: [0, 0],
-                size: self.canvas,
-            };
-            rect.origin[axis] = start;
-            rect.size[axis] = lines.min(self.canvas[axis] - start);
-            let samples = rect.read(image, self.canvas[0]);
-            let values = self.block(rect, &samples, |encoder, a, b| {
-                let mut jobs = Vec::new();
-                grain_iir::append_pass(
-                    &mut jobs,
+            let source = self.pages[image].as_ref().unwrap();
+            let forward = self.pages[mid].as_ref().unwrap();
+            let iir = grain_iir::SegmentPipeline::new(self.backend, sigmas);
+            for axis in [1, 0] {
+                sweep(
                     self.backend,
-                    rect.size[0],
-                    rect.size[1],
-                    sigmas,
-                    axis as u32,
-                    a,
-                    b,
-                );
-                encode_job(encoder, &jobs[0]);
-                false
-            })?;
-            rect.write(image, self.canvas[0], &values);
+                    &iir,
+                    [source, forward],
+                    &self.carry,
+                    axis,
+                    false,
+                    self.options,
+                )?;
+                sweep(
+                    self.backend,
+                    &iir,
+                    [forward, source],
+                    &self.carry,
+                    axis,
+                    true,
+                    self.options,
+                )?;
+            }
         }
         Ok(())
     }
 }
 
-impl WgpuBackend {
-    pub(super) fn tiled_wide_grain(
-        &self,
-        gp: &crate::GrainGpuParams,
-        canvas: [u32; 2],
-        reference: GrainReference,
-        density: Vec<f32>,
-        options: FilmRenderOptions<'_>,
-    ) -> Result<Vec<f32>, OutputError> {
-        let grain = TiledGrain {
-            backend: self,
-            gp,
-            canvas,
-            reference,
-            options,
-            workspace: tiled::TileWorkspace::default(),
-        };
-        let mut images = [Some(density), None, None, None, None];
-        let side = self.tile_side(canvas, &tiled::Dependencies { halo: 0 }, false)?;
-        for step in steps(gp) {
-            match step {
-                Step::Pixel { .. } => grain.point_step(step, &mut images, side)?,
-                Step::Blur { sigmas, image, .. } => {
-                    grain.blur(images[image as usize].as_mut().unwrap(), sigmas)?
-                }
+fn sweep(
+    backend: &WgpuBackend,
+    iir: &grain_iir::SegmentPipeline<'_>,
+    [source, target]: [&GpuPages; 2],
+    carry: &wgpu::Buffer,
+    axis: usize,
+    reverse: bool,
+    options: FilmRenderOptions<'_>,
+) -> Result<(), OutputError> {
+    const SEGMENTS_PER_SUBMISSION: u32 = 8;
+    let grid = source.grid();
+    let count = grid[1 - axis];
+    for stripe in 0..grid[axis] {
+        for base in (0..count).step_by(SEGMENTS_PER_SUBMISSION as usize) {
+            options.check_cancelled()?;
+            let mut encoder = backend.device.create_command_encoder(&Default::default());
+            for ordinal in base..(base + SEGMENTS_PER_SUBMISSION).min(count) {
+                let pos = if reverse {
+                    count - 1 - ordinal
+                } else {
+                    ordinal
+                };
+                let location = if axis == 1 {
+                    [pos, stripe]
+                } else {
+                    [stripe, pos]
+                };
+                let (rect, input) = source.page(location);
+                let (_, output) = target.page(location);
+                // Separate passes give storage visibility before the next
+                // page reads the carry. One stripe reuses the same records.
+                let job = iir.job(
+                    rect.size,
+                    axis,
+                    reverse,
+                    ordinal == 0,
+                    [input, output, carry],
+                );
+                encode_job(&mut encoder, &job);
             }
+            backend.submit_tile(encoder, options)?;
+            tracing::debug!(target: "emulora_gpu::tiled_export::iir_batch", axis, reverse, stripe, base);
         }
-        Ok(images[Plane::Density as usize].take().unwrap())
     }
+    options.check_cancelled()
 }
 
 #[cfg(test)]
@@ -638,16 +673,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn whole_line_strips_preserve_every_wide_iir_output_bit() {
-        let Some(mut backend) = WgpuBackend::new() else {
+    fn gpu_carry_matches_forward_high_words_and_legacy_two_axis_output() {
+        let Some(backend) = WgpuBackend::new() else {
             assert!(std::env::var_os("EMULORA_REQUIRE_GPU").is_none());
             return;
         };
-        backend.configure_tiled_export(TiledExportConfig {
-            max_core_side: 53,
-            ..Default::default()
-        });
-        let canvas = [513, 127];
+        println!(
+            "carry Vulkan adapter: {}",
+            backend.device.adapter_info().name
+        );
+        for (canvas, sigmas) in [
+            ([513, 127], [64.0, 3.0, 0.0]),
+            ([1, 131], [0.0, 130.0, 2.5]),
+            ([137, 1], [260.0, 0.0, 130.0]),
+        ] {
+            check_segmented_iir(&backend, canvas, sigmas);
+        }
+    }
+
+    fn check_segmented_iir(backend: &WgpuBackend, canvas: [u32; 2], sigmas: [f32; 3]) {
         let full = tiled::Rect {
             origin: [0, 0],
             size: canvas,
@@ -655,42 +699,130 @@ mod tests {
         let workspace = tiled::TileWorkspace::default();
         let a = workspace.plane(&backend.device, "iir_reference_input", full);
         let b = workspace.plane(&backend.device, "iir_reference_intermediate", full);
+        let read = workspace.plane(&backend.device, "carry_result", full);
         let input: Vec<f32> = (0..full.samples())
-            .map(|i| ((i * 307) % 997) as f32 / 648.0 + if i / 3 % 513 >= 239 { 0.7 } else { 0.0 })
+            .map(|i| {
+                ((i * 307) % 997) as f32 / 648.0
+                    + if i / 3 % canvas[0] as usize >= canvas[0] as usize / 2 {
+                        0.7
+                    } else {
+                        0.0
+                    }
+            })
             .collect();
         backend
             .queue
             .write_buffer(&a, 0, bytemuck::cast_slice(&input));
-        let sigmas = [64.0, 3.0, 0.0];
-        let mut jobs = Vec::new();
-        grain_iir::append_pass(&mut jobs, &backend, canvas[0], canvas[1], sigmas, 1, &a, &b);
-        grain_iir::append_pass(&mut jobs, &backend, canvas[0], canvas[1], sigmas, 0, &b, &a);
-        let mut encoder = backend.device.create_command_encoder(&Default::default());
-        for job in &jobs {
-            encode_job(&mut encoder, job);
-        }
         let options = FilmRenderOptions::default();
-        let expected = backend
-            .read_tile_buffer(encoder, &a, &workspace, options)
-            .unwrap();
-
-        let grain = TiledGrain {
-            backend: &backend,
-            gp: &parameters(),
-            canvas,
-            options,
-            reference: GrainReference::default(),
-            workspace: tiled::TileWorkspace::default(),
+        let iir = grain_iir::SegmentPipeline::new(backend, sigmas);
+        let carry = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("carry_test"),
+            size: grain_iir::carry_bytes(canvas[0].max(canvas[1])),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let pages = GpuPages::new(&backend.device, canvas, 53);
+        let forward_pages = GpuPages::new(&backend.device, canvas, 53);
+        let new_encoder = || backend.device.create_command_encoder(&Default::default());
+        let read_buffer = |encoder, buffer| {
+            backend
+                .read_tile_buffer(encoder, buffer, &workspace, options)
+                .unwrap()
         };
-        let mut actual = input;
-        grain.iir_axis(&mut actual, sigmas, 1).unwrap();
-        grain.iir_axis(&mut actual, sigmas, 0).unwrap();
-        assert!(
-            actual
-                .iter()
-                .zip(expected)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
+        let read_pages = |pages: &GpuPages| {
+            let mut encoder = new_encoder();
+            pages.read(backend, &mut encoder, (&read, full));
+            read_buffer(encoder, &read)
+        };
+        let assert_bits = |actual: Vec<f32>, expected: Vec<f32>, stage: &str| {
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "carry mismatch on {canvas:?} {sigmas:?} {stage}"
+            );
+        };
+        let mut encoder = new_encoder();
+        pages.write(backend, &mut encoder, (&a, full), full);
+        backend.submit_tile(encoder, options).unwrap();
+        for (axis, legacy_source, legacy_target) in [(1, &a, &b), (0, &b, &a)] {
+            let mut encoder = new_encoder();
+            encode_job(
+                &mut encoder,
+                &iir.job(
+                    canvas,
+                    axis,
+                    false,
+                    true,
+                    [legacy_source, legacy_target, &carry],
+                ),
+            );
+            let expected_forward = read_buffer(encoder, legacy_target);
+            sweep(
+                backend,
+                &iir,
+                [&pages, &forward_pages],
+                &carry,
+                axis,
+                false,
+                options,
+            )
+            .unwrap();
+            assert_bits(
+                read_pages(&forward_pages),
+                expected_forward,
+                "forward high words",
+            );
+
+            sweep(
+                backend,
+                &iir,
+                [&forward_pages, &pages],
+                &carry,
+                axis,
+                true,
+                options,
+            )
+            .unwrap();
+            let mut jobs = Vec::new();
+            grain_iir::append_pass(
+                &mut jobs,
+                backend,
+                canvas[0],
+                canvas[1],
+                sigmas,
+                axis as u32,
+                legacy_source,
+                legacy_target,
+            );
+            let mut encoder = new_encoder();
+            encode_job(&mut encoder, &jobs[0]);
+            assert_bits(
+                read_pages(&pages),
+                read_buffer(encoder, legacy_target),
+                "legacy complete axis",
+            );
+        }
+    }
+
+    #[test]
+    fn wide_grain_rejects_over_budget_pages_before_allocation() {
+        let Some(backend) = WgpuBackend::new() else {
+            assert!(std::env::var_os("EMULORA_REQUIRE_GPU").is_none());
+            return;
+        };
+        let mut gp = parameters();
+        gp.grain_blur = 64.0;
+        let attempt = TiledGrain::new(
+            &backend,
+            &gp,
+            [16000, 12000],
+            GrainReference::default(),
+            FilmRenderOptions::default(),
         );
+        assert!(matches!(attempt, Err(OutputError::DeviceLimitExceeded)));
     }
 
     fn render(backend: &WgpuBackend, gp: &crate::GrainGpuParams) -> Vec<f32> {

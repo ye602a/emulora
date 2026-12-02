@@ -8,6 +8,10 @@ layout(set=0,binding=0,std140) uniform Params { uvec4 shape; uvec4 enabled; } p;
 layout(set=0,binding=1,std430) readonly buffer Input { float value[]; } source;
 layout(set=0,binding=2,std430) buffer Output { float value[]; } dest;
 layout(set=0,binding=3,std430) readonly buffer Coeff { vec2 value[]; } coeff;
+#ifdef EMULORA_IIR_CARRY
+layout(set=0,binding=4,std430) buffer Carry { vec2 value[]; } carry;
+#endif
+
 vec2 two_sum(float a, float b) {
     precise float s = a + b;
     precise float bb = s - a;
@@ -82,6 +86,27 @@ void main() {
         for(uint i=0u;i<length;i++) dest.value[base+i*stride]=source.value[base+i*stride];
         return;
     }
+#ifdef EMULORA_IIR_CARRY
+    // Only a physical endpoint initializes a sweep. Other pages load
+    // the three high/low pairs left by the previous dispatch.
+    bool reverse=(p.shape.w & 1u)!=0u;
+    bool initial=(p.shape.w & 2u)!=0u;
+    uint state=t*3u;
+    vec2 a,b,c;
+    if(initial) {
+        uint edge=reverse ? length-1u : 0u;
+        a=vec2(source.value[base+edge*stride],0.0); b=a; c=a;
+    } else {
+        a=carry.value[state]; b=carry.value[state+1u]; c=carry.value[state+2u];
+    }
+    for(uint i=0u;i<length;i++) {
+        uint index=base+(reverse ? length-1u-i : i)*stride;
+        vec2 v=step_value(source.value[index],a,b,c,channel);
+        dest.value[index]=v.x;
+        c=b; b=a; a=v;
+    }
+    carry.value[state]=a; carry.value[state+1u]=b; carry.value[state+2u]=c;
+#else
     vec2 a=vec2(source.value[base],0.0),b=a,c=a;
     for(uint i=0u;i<length;i++) {
         vec2 v=step_value(source.value[base+i*stride],a,b,c,channel);
@@ -95,4 +120,5 @@ void main() {
         dest.value[index]=v.x;
         c=b;b=a;a=v;
     }
+#endif
 }
