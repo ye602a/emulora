@@ -481,6 +481,18 @@ pub fn develop(
     params: &RuntimeParams,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
+    develop_with_temporal_grain(log_raw, film, params, backend, None)
+}
+
+/// The video bridge supplies a separate source-anchored density field.
+/// Ordinary still recipes continue to use the original grain generator.
+pub(crate) fn develop_with_temporal_grain(
+    log_raw: &ImageBuf,
+    film: &Profile,
+    params: &RuntimeParams,
+    backend: &dyn ComputeBackend,
+    temporal_grain: Option<crate::host::TemporalGrain>,
+) -> ImageBuf {
     let stage_timings = stage_timings_enabled();
     let pix_um = pixel_size_um(params.camera.film_format_mm, log_raw.width, log_raw.height);
     // f64 chain for Python parity — curves are f64 in the profile JSON.
@@ -531,7 +543,9 @@ pub fn develop(
 
     // Grain
     let grain = &params.film_render.grain;
-    if grain.active {
+    if let Some(temporal) = temporal_grain {
+        temporal.apply(&mut density_cmy);
+    } else if grain.active {
         let t = Instant::now();
         // Use f64 throughout — Python reads these from JSON as f64; the
         // f32 storage in `GrainParams` would otherwise truncate to ~7

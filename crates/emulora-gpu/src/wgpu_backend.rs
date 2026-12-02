@@ -26,6 +26,8 @@ mod tiled_pages;
 #[cfg(feature = "wgpu-backend")]
 #[path = "tiled_shaders.rs"]
 mod tiled_shaders;
+pub use film_output::Rgb16Execution;
+pub use layered_grain::DEFAULT_DENSITY_WORKSPACE_BUDGET;
 #[cfg(feature = "wgpu-backend")]
 pub use tiled::TiledExportConfig;
 #[cfg(feature = "wgpu-backend")]
@@ -210,6 +212,7 @@ pub struct WgpuBackend {
     submission_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     grain_reference: Option<GrainReference>,
     tiled_export: TiledExportConfig,
+    density_workspace_budget: u64,
     work_images: std::sync::Mutex<WorkImageCache>,
     negative_cache: std::sync::Mutex<NegativeCache<wgpu::Buffer>>,
     /// Cache compiled compute pipelines keyed by shader source pointer.
@@ -351,6 +354,7 @@ impl WgpuBackend {
             submission_lock,
             grain_reference: None,
             tiled_export: TiledExportConfig::default(),
+            density_workspace_budget: DEFAULT_DENSITY_WORKSPACE_BUDGET,
             work_images: std::sync::Mutex::new(WorkImageCache::default()),
             negative_cache: std::sync::Mutex::new(NegativeCache::default()),
             pipeline_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3074,6 +3078,10 @@ impl ComputeBackend for WgpuBackend {
 
     fn is_gpu(&self) -> bool {
         true
+    }
+
+    fn wgpu_backend(&self) -> Option<&WgpuBackend> {
+        Some(self)
     }
 
     fn name(&self) -> &str {

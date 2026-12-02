@@ -415,7 +415,7 @@ impl LayeredGrainState {
 
 // A limit for this request's density pages, FIR scratch and carry. The
 // existing render tiles and coarse diffusion grids have their own workspace.
-const DENSITY_WORKSPACE_BUDGET: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_DENSITY_WORKSPACE_BUDGET: u64 = 1024 * 1024 * 1024;
 
 fn density_workspace_bytes(canvas: [u32; 2], planes: u64, side: u32, fir_halo: Option<u32>) -> u64 {
     let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
@@ -476,10 +476,10 @@ impl<'a> TiledGrain<'a> {
             side,
             fir_halo,
         );
-        if bytes > DENSITY_WORKSPACE_BUDGET || carry_bytes > tiled::plane_limit(&limit) {
+        if bytes > backend.density_workspace_budget || carry_bytes > tiled::plane_limit(&limit) {
             tracing::warn!(
                 bytes,
-                budget = DENSITY_WORKSPACE_BUDGET,
+                budget = backend.density_workspace_budget,
                 "tiled grain workspace exceeds its GPU budget"
             );
             return Err(OutputError::DeviceLimitExceeded);

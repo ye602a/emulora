@@ -209,6 +209,12 @@ pub trait ComputeBackend: Send + Sync {
         false
     }
 
+    /// Access the resident GPU output facilities when backed by wgpu.
+    #[cfg(feature = "wgpu-backend")]
+    fn wgpu_backend(&self) -> Option<&wgpu_backend::WgpuBackend> {
+        None
+    }
+
     fn name(&self) -> &str;
 }
 

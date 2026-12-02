@@ -125,6 +125,44 @@ released, and cancellation cannot retract GPU writes already executed.
 bypasses density reuse, counters and publication tickets. It shares the device
 and compiled pipelines without saving or restoring global photo-cache state.
 
+## The v0.4 host facade
+
+Use `emulora_core::host::RenderSession` with a prepared `Pipeline`. A window host
+can request the engine descriptor on its own adapter with
+`RenderSession::shared_device_descriptor`, then attach its matching device, queue
+and submission gate using `RenderSession::from_shared_device`. The standalone
+and CPU constructors use the existing device selection and CPU implementation.
+
+`GpuConfig` sets the RGB16 tile policy and three independent caps. Idle work
+images and the completed negative snapshot are optional retention. Tiled
+wide-grain density/carry has its own per-render workspace cap. A wide render
+that exceeds it fails without switching filters. These caps exclude resident
+in-flight work planes, optical scratch and output transport.
+
+```rust,ignore
+use emulora_core::host::{FrameSource, RenderSession, Sink};
+
+let session = RenderSession::standalone();
+let plan = session.plan(&film, FrameSource::Single(&image), Sink::Float, options)?;
+let (output, receipt) = plan.render()?;
+```
+
+Use `Sink::Float` for the historical CPU/GPU path and multi-exposure input.
+`Sink::Rgb16` is the explicit GPU-packed route and automatically tiles full
+canvases according to the device limits and plan. `Sink::Gpu` uses
+`FramePlan::render_gpu` to record the existing scoped consumer. Both GPU
+sinks also support the post-development `DisplayRegion`. CLI file export
+preserves historical quantization. The GUI previews through the shared
+session and displays the completed frame's backend.
+
+Successful receipts report the actual backend, canvas/route, cross-segment
+grain carry and intermediate readback bytes. The total includes shared optical
+grids and scalar reductions where the tiled route needs them. Density is
+counted separately. Both exclude final image transfer. `None` is an
+uninstrumented legacy per-stage GPU route. Use `FilmRenderOptions` for source
+identity and cancellation and publish output after successful completion.
+The original functions and exhaustive `OutputError` enum remain available.
+
 ## Interface reference
 
 | Capability | Contract |

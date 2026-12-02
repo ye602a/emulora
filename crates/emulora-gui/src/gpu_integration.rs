@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
 use eframe::{UserEvent, wgpu};
-use emulora_gpu::{ComputeBackend, cpu_backend::CpuBackend, wgpu_backend::WgpuBackend};
+use emulora_core::host::RenderSession;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -14,17 +14,18 @@ use crate::App;
 pub(crate) fn configuration() -> WgpuConfiguration {
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     setup.device_descriptor = Arc::new(|adapter| {
-        let mut descriptor = film_device_descriptor(adapter).unwrap_or_else(|| {
-            let required_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
-                wgpu::Limits::downlevel_webgl2_defaults()
-            } else {
-                wgpu::Limits::default()
-            };
-            wgpu::DeviceDescriptor {
-                required_limits,
-                ..Default::default()
-            }
-        });
+        let mut descriptor =
+            RenderSession::shared_device_descriptor(adapter).unwrap_or_else(|| {
+                let required_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+                    wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    wgpu::Limits::default()
+                };
+                wgpu::DeviceDescriptor {
+                    required_limits,
+                    ..Default::default()
+                }
+            });
         descriptor.label = Some("Emulora UI and film device");
         descriptor.required_limits.max_texture_dimension_2d =
             adapter.limits().max_texture_dimension_2d;
@@ -46,7 +47,7 @@ pub(crate) fn configuration() -> WgpuConfiguration {
                         wgpu::DeviceType::DiscreteGpu
                     };
                     (
-                        film_device_descriptor(adapter).is_some(),
+                        RenderSession::shared_device_descriptor(adapter).is_some(),
                         adapter.get_info().device_type == preferred_gpu,
                     )
                 })
@@ -60,18 +61,17 @@ pub(crate) fn configuration() -> WgpuConfiguration {
     }
 }
 
-fn film_device_descriptor(adapter: &wgpu::Adapter) -> Option<wgpu::DeviceDescriptor<'static>> {
-    let descriptor = WgpuBackend::device_descriptor(adapter);
-    let limits = &descriptor.required_limits;
-    // The engine advertises adapter-specific limits. Its 1D pixel kernels still
-    // require 1024 invocations, and wide grain requires Vulkan SPIR-V passthrough.
-    (descriptor
-        .required_features
-        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
-        && limits.max_compute_invocations_per_workgroup >= 1024
-        && limits.max_compute_workgroup_size_x >= 1024
-        && limits.check_limits(&adapter.limits()))
-    .then_some(descriptor)
+pub(crate) fn attach_film_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    submission_gate: Arc<Mutex<()>>,
+) -> Result<RenderSession, emulora_core::host::RenderError> {
+    RenderSession::from_shared_device(
+        device.clone(),
+        queue.clone(),
+        Some(submission_gate),
+        Default::default(),
+    )
 }
 
 pub(crate) fn run(
@@ -100,30 +100,15 @@ pub(crate) fn run(
                     }
                     _ => false,
                 };
-                let (backend, notice): (Arc<dyn ComputeBackend>, _) = if use_gpu
-                    && let Some(state) = &cc.wgpu_render_state
-                    && state
-                        .device
-                        .features()
-                        .contains(wgpu::Features::PASSTHROUGH_SHADERS)
-                {
-                    tracing::info!(adapter = %state.adapter.get_info().name, "using shared Vulkan device");
-                    (
-                        Arc::new(WgpuBackend::from_device_with_submission_lock(
-                            state.device.clone(),
-                            state.queue.clone(),
-                            Some(worker_lock),
-                        )),
-                        None,
-                    )
+                let shared = if use_gpu && let Some(state) = &cc.wgpu_render_state {
+                    attach_film_device(&state.device, &state.queue, worker_lock).ok()
                 } else {
-                    (
-                        Arc::new(CpuBackend),
-                        use_gpu.then_some(
-                            "Film preview is using the CPU. The display adapter lacks Vulkan film compute support.",
-                        ),
-                    )
+                    None
                 };
+                let notice = (use_gpu && shared.is_none()).then_some(
+                    "Film preview is using the CPU. The display adapter lacks Vulkan film compute support.",
+                );
+                let backend = Arc::new(shared.unwrap_or_else(RenderSession::cpu));
                 let mut app = App::new(backend, initial_image);
                 app.backend_notice = notice;
                 app_created = true;

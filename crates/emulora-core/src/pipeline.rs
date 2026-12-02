@@ -993,7 +993,13 @@ impl Pipeline {
         image: ImageBuf,
         backend: &dyn ComputeBackend,
     ) -> Result<ImageBuf, emulora_gpu::OutputError> {
-        self.try_process_input(std::borrow::Cow::Owned(image), backend)
+        self.try_process_input(
+            std::borrow::Cow::Owned(image),
+            backend,
+            Default::default(),
+            None,
+        )
+        .map(|(image, _)| image)
     }
 
     /// Render from a borrowed image at the recipe's working scale.
@@ -1002,14 +1008,23 @@ impl Pipeline {
         image: &ImageBuf,
         backend: &dyn ComputeBackend,
     ) -> Result<ImageBuf, emulora_gpu::OutputError> {
-        self.try_process_input(std::borrow::Cow::Borrowed(image), backend)
+        self.try_process_input(
+            std::borrow::Cow::Borrowed(image),
+            backend,
+            Default::default(),
+            None,
+        )
+        .map(|(image, _)| image)
     }
 
-    fn try_process_input(
+    pub(crate) fn try_process_input(
         &self,
         image: std::borrow::Cow<'_, ImageBuf>,
         backend: &dyn ComputeBackend,
-    ) -> Result<ImageBuf, emulora_gpu::OutputError> {
+        options: emulora_gpu::FilmRenderOptions<'_>,
+        temporal_grain: Option<crate::host::TemporalGrain>,
+    ) -> Result<(ImageBuf, bool), emulora_gpu::OutputError> {
+        options.check_cancelled()?;
         emulora_gpu::output::validate_rgb_image(&image)?;
         let stage_timings = stage_timings_enabled();
         // Working-resolution rescale (io.upscale_factor) — mirrors Python's
@@ -1043,9 +1058,9 @@ impl Pipeline {
         // extended resident chain, including camera/scanner lens blur,
         // highlight boost, and enlarger diffusion. Backends that do not
         // implement the resident chain return `None` and fall through.
-        if let Some(out) = self.run_resident(&image, backend, &color_ref, Default::default())? {
+        if let Some(out) = self.run_resident(&image, backend, &color_ref, options)? {
             tracing::info!("pipeline: gpu-resident fast path complete");
-            return Ok(out);
+            return Ok((out, true));
         }
 
         let t = Instant::now();
@@ -1060,7 +1075,11 @@ impl Pipeline {
             color_ref.filming_exposure_correction,
         );
         print_stage_timing(stage_timings, "filming_expose", t);
-        Ok(self.finish_log_exposure(&log_raw, backend, &color_ref, stage_timings))
+        options.check_cancelled()?;
+        let output =
+            self.finish_log_exposure(&log_raw, backend, &color_ref, stage_timings, temporal_grain);
+        options.check_cancelled()?;
+        Ok((output, false))
     }
 
     fn finish_log_exposure(
@@ -1069,10 +1088,17 @@ impl Pipeline {
         backend: &dyn ComputeBackend,
         color_ref: &crate::color_reference::ColorReference,
         stage_timings: bool,
+        temporal_grain: Option<crate::host::TemporalGrain>,
     ) -> ImageBuf {
         dump_if_env("EMULORA_DUMP_FILM_LOG_RAW", log_raw);
         let t = Instant::now();
-        let filmed = stages::filming::develop(log_raw, &self.film, &self.params, backend);
+        let filmed = stages::filming::develop_with_temporal_grain(
+            log_raw,
+            &self.film,
+            &self.params,
+            backend,
+            temporal_grain,
+        );
         print_stage_timing(stage_timings, "filming_develop", t);
         tracing::info!("pipeline: filming complete");
         dump_if_env("EMULORA_DUMP_FILM_DENSITY", &filmed);
@@ -1199,12 +1225,24 @@ impl Pipeline {
             emulora_math::colorspace::RgbColorSpace,
         ) -> R,
     ) -> Result<Option<R>, emulora_gpu::OutputRequestError> {
+        let (space, _) = self.resident_color_route()?;
+        Ok(self.try_with_prepared_params(image, |params| consume(params, space))?)
+    }
+
+    pub(crate) fn resident_color_route(
+        &self,
+    ) -> Result<(emulora_math::colorspace::RgbColorSpace, bool), emulora_gpu::OutputRequestError>
+    {
         let space = stages::scanning::output_space(&self.params.io.output_color_space);
         emulora_gpu::OutputRequestError::check_color_output(
             space,
             self.params.io.output_cctf_encoding,
         )?;
-        Ok(self.try_with_prepared_params(image, |params| consume(params, space))?)
+        Ok((space, self.tc_lut.is_some() || self.mallett_core.is_some()))
+    }
+
+    pub(crate) fn has_highlight_boost(&self) -> bool {
+        self.params.film_render.halation.boost_ev != 0.0
     }
 
     fn try_with_prepared_params<R>(
@@ -1236,7 +1274,7 @@ impl Pipeline {
             && (self.params.io.output_cctf_encoding || self.output_gamut.is_perceptual())
     }
 
-    fn prepare_border_135(
+    pub(crate) fn prepare_border_135(
         &self,
         dimensions: [u32; 2],
     ) -> Result<Option<emulora_gpu::FilmBorderGpuParams>, emulora_gpu::output::OutputError> {
@@ -1784,7 +1822,7 @@ impl Pipeline {
         };
 
         let hboost = &self.params.film_render.halation;
-        let highlight_boost = if hboost.boost_ev != 0.0 {
+        let highlight_boost = if self.has_highlight_boost() {
             Some(emulora_gpu::HighlightBoostGpuParams {
                 boost_ev: hboost.boost_ev,
                 boost_range: hboost.boost_range,
@@ -1917,7 +1955,7 @@ pub fn resize_working_image(image: &ImageBuf, factor: f32) -> Option<ImageBuf> {
     Some(ImageBuf::from_data(new_w, new_h, data))
 }
 
-fn working_dimensions(image: &ImageBuf, factor: f32) -> [u32; 2] {
+pub(crate) fn working_dimensions(image: &ImageBuf, factor: f32) -> [u32; 2] {
     if factor <= 0.0 || (factor - 1.0).abs() < 1e-6 {
         [image.width, image.height]
     } else {

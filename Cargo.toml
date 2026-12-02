@@ -8,6 +8,7 @@ members = [
     "crates/emulora-photo-input",
     "crates/emulora-cli",
     "crates/emulora-gui",
+    "crates/emulora-ofx",
 ]
 
 [workspace.package]
