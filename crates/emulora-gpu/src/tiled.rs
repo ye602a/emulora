@@ -2,7 +2,8 @@
 use super::*;
 use crate::{DiffusionGpuPlan, FilmChainParams};
 use emulora_math::colorspace::RgbColorSpace;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use tiled_pages::GpuPages;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TiledExportConfig {
@@ -91,7 +92,7 @@ pub(super) fn canvas(p: &FilmChainParams<'_>) -> [u32; 2] {
         .map_or([p.image.width, p.image.height], |border| border.canvas)
 }
 
-fn plane_limit(limits: &wgpu::Limits) -> u64 {
+pub(super) fn plane_limit(limits: &wgpu::Limits) -> u64 {
     limits
         .max_buffer_size
         .min(limits.max_storage_buffer_binding_size)
@@ -145,6 +146,7 @@ pub(super) fn read_source(p: &FilmChainParams<'_>, eval: Rect) -> Vec<f32> {
 
 #[derive(Default)]
 pub(super) struct TileWorkspace {
+    pub(super) density_readback_bytes: Cell<u64>,
     buffers: RefCell<std::collections::HashMap<&'static str, wgpu::Buffer>>,
     constants: RefCell<std::collections::HashMap<&'static str, wgpu::Buffer>>,
 }
@@ -208,11 +210,31 @@ pub(super) enum TileStage {
     Output,
 }
 
+pub(super) enum TilePixels<'a> {
+    Source(&'a [f32]),
+    Density(&'a GpuPages),
+}
+
+impl<'a> TilePixels<'a> {
+    pub(super) fn density(&self) -> Option<&'a GpuPages> {
+        match self {
+            Self::Density(pages) => Some(pages),
+            Self::Source(_) => None,
+        }
+    }
+
+    pub(super) fn source(&self) -> &'a [f32] {
+        match self {
+            Self::Source(samples) => samples,
+            Self::Density(_) => unreachable!("GPU density is only read by the encoder"),
+        }
+    }
+}
+
 pub(super) struct Tile<'a> {
     pub eval: Rect,
     pub stage: TileStage,
-    pub data: &'a [f32],
-    pub density_input: bool,
+    pub pixels: TilePixels<'a>,
     pub peak: Option<f32>,
     pub camera_field: Option<&'a DiffusionField<'a>>,
     pub enlarger_field: Option<&'a DiffusionField<'a>>,
@@ -367,7 +389,7 @@ struct DiffusionScan<'a> {
     stage: TileStage,
     peak: Option<f32>,
     camera: Option<&'a DiffusionField<'a>>,
-    density: Option<&'a [f32]>,
+    density: Option<&'a GpuPages>,
 }
 
 pub(super) fn tiles(canvas: [u32; 2], side: u32) -> impl Iterator<Item = Rect> {
@@ -467,14 +489,14 @@ impl WgpuBackend {
                 }),
             };
             let eval = core.expand(size, deps.halo);
-            let data = scan
-                .density
-                .map_or_else(|| read_source(p, eval), |v| eval.read(v, size[0]));
+            let data = scan.density.is_none().then(|| read_source(p, eval));
             let tile = Tile {
                 eval,
                 stage: scan.stage,
-                data: &data,
-                density_input: scan.density.is_some(),
+                pixels: match scan.density {
+                    Some(density) => TilePixels::Density(density),
+                    None => TilePixels::Source(data.as_deref().unwrap()),
+                },
                 peak: scan.peak,
                 camera_field: scan.camera,
                 enlarger_field: None,
@@ -546,9 +568,8 @@ impl WgpuBackend {
                 let data = read_source(p, eval);
                 let tile = Tile {
                     eval,
-                    data: &data,
+                    pixels: TilePixels::Source(&data),
                     stage: TileStage::Peak,
-                    density_input: false,
                     peak: None,
                     camera_field: None,
                     enlarger_field: None,
@@ -579,29 +600,7 @@ impl WgpuBackend {
                 )
             })
             .transpose()?;
-        let mut density = None;
-        if let Some(grain) = wide_grain {
-            let deps = Dependencies::new(p, TileStage::Density, false);
-            let side = self.tile_side(size, &deps, p.highlight_boost.is_some())?;
-            let mut values = vec![0.0; channels];
-            for core in tiles(size, side) {
-                options.check_cancelled()?;
-                let eval = core.expand(size, deps.halo);
-                let input = read_source(p, eval);
-                let tile = Tile {
-                    eval,
-                    data: &input,
-                    stage: TileStage::Density,
-                    density_input: false,
-                    peak,
-                    camera_field: camera_field.as_ref(),
-                    enlarger_field: None,
-                    workspace: &workspace,
-                };
-                let block =
-                    self.read_tile_f32(p, space, options, &tile, Some(core.relative_to(eval)))?;
-                core.write(&mut values, size[0], &block);
-            }
+        let density = if let Some(grain) = wide_grain {
             let reference = self
                 .grain_reference
                 .map(|r| {
@@ -610,8 +609,40 @@ impl WgpuBackend {
                     })
                 })
                 .unwrap_or_default();
-            density = Some(self.tiled_wide_grain(grain, size, reference, values, options)?);
-        }
+            let grain = layered_grain::TiledGrain::new(self, grain, size, reference, options)?;
+            let deps = Dependencies::new(p, TileStage::Density, false);
+            let side = self.tile_side(size, &deps, p.highlight_boost.is_some())?;
+            for core in tiles(size, side) {
+                options.check_cancelled()?;
+                let eval = core.expand(size, deps.halo);
+                let input = read_source(p, eval);
+                let tile = Tile {
+                    eval,
+                    pixels: TilePixels::Source(&input),
+                    stage: TileStage::Density,
+                    peak,
+                    camera_field: camera_field.as_ref(),
+                    enlarger_field: None,
+                    workspace: &workspace,
+                };
+                self.with_film_output_impl(
+                    FilmInput::Tiled(p, &tile),
+                    space,
+                    options,
+                    None,
+                    |_, encoder, output| {
+                        grain
+                            .density()
+                            .write(self, encoder, (output.buffer, eval), core);
+                        Ok(())
+                    },
+                    Ok,
+                )?;
+            }
+            Some(grain.run()?)
+        } else {
+            None
+        };
 
         let enlarger_field = p
             .enlarger_diffusion
@@ -627,7 +658,7 @@ impl WgpuBackend {
                         stage: TileStage::EnlargerGrid,
                         peak,
                         camera: camera_field.as_ref(),
-                        density: density.as_deref(),
+                        density: density.as_ref(),
                     },
                 )
             })
@@ -642,15 +673,14 @@ impl WgpuBackend {
         for core in tiles(size, side) {
             options.check_cancelled()?;
             let eval = core.expand(size, deps.halo);
-            let input = match &density {
-                Some(values) => eval.read(values, size[0]),
-                None => read_source(p, eval),
-            };
+            let input = density.is_none().then(|| read_source(p, eval));
             let tile = Tile {
                 eval,
-                data: &input,
+                pixels: match &density {
+                    Some(density) => TilePixels::Density(density),
+                    None => TilePixels::Source(input.as_deref().unwrap()),
+                },
                 stage: TileStage::Output,
-                density_input: density.is_some(),
                 peak,
                 camera_field: camera_field.as_ref(),
                 enlarger_field: enlarger_field.as_ref(),
@@ -666,6 +696,13 @@ impl WgpuBackend {
             tracing::debug!(target: "emulora_gpu::tiled_export::output_core", origin = ?core.origin, size = ?core.size, "RGB16 output core completed");
         }
         options.check_cancelled()?;
+        tracing::debug!(
+            target: "emulora_gpu::tiled_export::readback",
+            internal_cpu_density_readback_bytes = workspace.density_readback_bytes.get(),
+            wide_iir_carry = density.is_some(),
+            core_side = side,
+            output_rgb16_bytes = channels as u64 * 2,
+        );
         Ok(Rgb16Image {
             width: size[0],
             height: size[1],

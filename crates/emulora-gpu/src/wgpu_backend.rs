@@ -21,6 +21,9 @@ mod work_image_tests;
 #[path = "tiled.rs"]
 mod tiled;
 #[cfg(feature = "wgpu-backend")]
+#[path = "tiled_pages.rs"]
+mod tiled_pages;
+#[cfg(feature = "wgpu-backend")]
 #[path = "tiled_shaders.rs"]
 mod tiled_shaders;
 #[cfg(feature = "wgpu-backend")]
@@ -1112,7 +1115,7 @@ impl WgpuBackend {
             FilmInput::Tiled(params, tile) => (params, None, Some(tile)),
         };
         let stage = tile.map_or(TileStage::Output, |t| t.stage);
-        let density_input = tile.is_some_and(|t| t.density_input);
+        let density_input = tile.and_then(|t| t.pixels.density());
         let options = if layers.is_some() {
             FilmRenderOptions {
                 source: None,
@@ -1253,16 +1256,17 @@ impl WgpuBackend {
         // (~0.5 GB/s) blit on this unified-memory GPU. With
         // MAPPABLE_PRIMARY_BUFFERS we create buf_a already mapped (MAP_WRITE)
         // and memcpy the input straight into its (shared) memory — no staging.
-        let input_f32 = (negative_hit.is_none() && !combined && !dark).then(|| {
-            if let Some(tile) = tile {
-                return Cow::Borrowed(tile.data);
-            }
-            scalars_to_f32(
-                &single_layer
-                    .map_or(image, |layer| layer.exposure.image)
-                    .data,
-            )
-        });
+        let input_f32 = (negative_hit.is_none() && !combined && !dark && density_input.is_none())
+            .then(|| {
+                if let Some(tile) = tile {
+                    return Cow::Borrowed(tile.pixels.source());
+                }
+                scalars_to_f32(
+                    &single_layer
+                        .map_or(image, |layer| layer.exposure.image)
+                        .data,
+                )
+            });
         let buf_a = if let Some(pair) = work_pair.as_ref() {
             let buf = pair.a.clone();
             // A reused buffer must be fully overwritten for each new image.
@@ -1596,7 +1600,7 @@ impl WgpuBackend {
         let film_exposure = sum.as_ref().unwrap_or(&buf_b);
         // A completed density hit bypasses the entire front pass, including
         // its CPU conversions, LUT uploads, uniforms and bind groups.
-        let filming_state = (negative_hit.is_none() && !density_input).then(|| {
+        let filming_state = (negative_hit.is_none() && density_input.is_none()).then(|| {
             // Filming density curves — already normalized by caller.
             let film_log_exp_f32: Vec<f32> = film_log_exposure.iter().map(|&v| v as f32).collect();
             let film_curves_f32: Vec<f32> = film_density_curves_normalized
@@ -2083,8 +2087,8 @@ impl WgpuBackend {
         };
 
         // 1. Front pass (hanatos or mallett): buf_a (rgb in) → buf_b (raw)
-        if density_input {
-            // The request-private buffer already contains exact grained density.
+        if let Some(density) = density_input {
+            density.read(self, &mut encoder, (&buf_a, tile.unwrap().eval));
         } else if let Some(snapshot) = negative_hit.as_ref() {
             // Published snapshots are immutable and separate from every work
             // pair. Downstream printing is free to overwrite this private copy.

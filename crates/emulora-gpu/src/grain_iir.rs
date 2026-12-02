@@ -11,8 +11,10 @@ pub(super) fn supported_by(backend: wgpu::Backend, features: wgpu::Features) -> 
     backend == wgpu::Backend::Vulkan && features.contains(wgpu::Features::PASSTHROUGH_SHADERS)
 }
 
-fn pipeline(backend: &WgpuBackend) -> CachedPipelineRef {
+fn pipeline(backend: &WgpuBackend, segmented: bool) -> CachedPipelineRef {
     const SPIRV: &[u8] = include_bytes!("../../emulora-shaders/vulkan/grain_iir.spv");
+    const CARRY: &[u8] = include_bytes!("../../emulora-shaders/vulkan/grain_iir_carry.spv");
+    let spirv = if segmented { CARRY } else { SPIRV };
     assert!(
         supported_by(
             backend.device.adapter_info().backend,
@@ -21,15 +23,16 @@ fn pipeline(backend: &WgpuBackend) -> CachedPipelineRef {
         "wide grain IIR requires validated Vulkan SPIR-V; narrow FIR remains available on other backends"
     );
     let mut cache = backend.pipeline_cache.lock().unwrap();
-    let key = SPIRV.as_ptr() as usize;
+    let key = spirv.as_ptr() as usize;
     let item = cache.entry(key).or_insert_with(|| {
         let types = [
             wgpu::BufferBindingType::Uniform,
             wgpu::BufferBindingType::Storage { read_only: true },
             wgpu::BufferBindingType::Storage { read_only: false },
             wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: false },
         ];
-        let entries: Vec<_> = types
+        let entries: Vec<_> = types[..4 + usize::from(segmented)]
             .iter()
             .enumerate()
             .map(|(i, ty)| wgpu::BindGroupLayoutEntry {
@@ -50,8 +53,9 @@ fn pipeline(backend: &WgpuBackend) -> CachedPipelineRef {
                 entries: &entries,
             });
         // SAFETY: checked-in shader is compiled/validated with pinned glslang;
-        // four bindings match the layout, complete line ownership prevents
-        // races, and every invocation checks its line bounds before indexing.
+        // bindings match both selected layouts. Invocations own entire
+        // lines (or page segments), including their disjoint carry records,
+        // and check the local line count before indexing.
         let module = unsafe {
             backend.device.create_shader_module_passthrough(
                 wgpu::ShaderModuleDescriptorPassthrough {
@@ -63,7 +67,7 @@ fn pipeline(backend: &WgpuBackend) -> CachedPipelineRef {
                             workgroup_size: (256, 1, 1),
                         },
                     ]),
-                    spirv: Some(wgpu::util::make_spirv_raw(SPIRV)),
+                    spirv: Some(wgpu::util::make_spirv_raw(spirv)),
                     ..Default::default()
                 },
             )
@@ -126,7 +130,7 @@ pub(super) fn append_pass(
     dst: &wgpu::Buffer,
 ) {
     let device = &backend.device;
-    let shader = pipeline(backend);
+    let shader = pipeline(backend, false);
     let meta = [
         width,
         height,
@@ -137,27 +141,12 @@ pub(super) fn append_pass(
         (sigmas[2] >= 3.0) as u32,
         0,
     ];
-    let mut pairs = Vec::with_capacity(24);
-    for sigma in sigmas {
-        for value in if sigma >= 3.0 {
-            coefficients(sigma as f64)
-        } else {
-            [1.0, 0.0, 0.0, 0.0]
-        } {
-            let hi = value as f32;
-            pairs.extend([hi, (value - hi as f64) as f32]);
-        }
-    }
     let pb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("grain_iir_params"),
         contents: bytemuck::cast_slice(&meta),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let cb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("grain_iir_coefficients"),
-        contents: bytemuck::cast_slice(&pairs),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
+    let cb = coefficient_buffer(device, sigmas);
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("grain_iir"),
         layout: &shader.layout,
@@ -190,6 +179,111 @@ pub(super) fn append_pass(
         },
         (x, total.div_ceil(x)),
     ));
+}
+
+fn coefficient_buffer(device: &wgpu::Device, sigmas: [f32; 3]) -> wgpu::Buffer {
+    let mut pairs = Vec::with_capacity(24);
+    for sigma in sigmas {
+        for value in if sigma >= 3.0 {
+            coefficients(sigma as f64)
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        } {
+            let hi = value as f32;
+            pairs.extend([hi, (value - hi as f64) as f32]);
+        }
+    }
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("grain_iir_coefficients"),
+        contents: bytemuck::cast_slice(&pairs),
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
+pub(super) struct SegmentPipeline<'a> {
+    backend: &'a WgpuBackend,
+    shader: CachedPipelineRef,
+    coefficients: wgpu::Buffer,
+    enabled: [u32; 3],
+}
+
+impl<'a> SegmentPipeline<'a> {
+    pub(super) fn new(backend: &'a WgpuBackend, sigmas: [f32; 3]) -> Self {
+        Self {
+            backend,
+            shader: pipeline(backend, true),
+            coefficients: coefficient_buffer(&backend.device, sigmas),
+            enabled: sigmas.map(|sigma| u32::from(sigma >= 3.0)),
+        }
+    }
+
+    pub(super) fn job(
+        &self,
+        [width, height]: [u32; 2],
+        axis: usize,
+        reverse: bool,
+        initial: bool,
+        [source, target, carry]: [&wgpu::Buffer; 3],
+    ) -> GrainJob {
+        let [red, green, blue] = self.enabled;
+        let mode = u32::from(reverse) | (u32::from(initial) << 1);
+        let params = [width, height, axis as u32, mode, red, green, blue, 0];
+        let device = &self.backend.device;
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("grain_iir_segment_params"),
+            contents: bytemuck::cast_slice(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let entries = [&uniform, source, target, &self.coefficients, carry]
+            .map(wgpu::Buffer::as_entire_binding);
+        let [
+            uniform_binding,
+            source_binding,
+            target_binding,
+            coefficients_binding,
+            carry_binding,
+        ] = entries;
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("grain_iir_segment"),
+            layout: &self.shader.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_binding,
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: source_binding,
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: target_binding,
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: coefficients_binding,
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: carry_binding,
+                },
+            ],
+        });
+        let lines = if axis == 0 { width } else { height };
+        (
+            DispatchJob {
+                _params_buf: uniform,
+                pipeline: self.shader.clone(),
+                bg,
+            },
+            ((lines * 3).div_ceil(256), 1),
+        )
+    }
+}
+
+pub(super) fn carry_bytes(lines: u32) -> u64 {
+    // Three channels, three high/low recurrence values per line.
+    u64::from(lines) * 3 * 3 * 8
 }
 
 #[cfg(test)]

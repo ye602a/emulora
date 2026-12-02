@@ -40,6 +40,34 @@ selected effective blur radii need IIR but the device is not Vulkan or lacks
 passthrough support on another backend does not make this SPIR-V kernel usable.
 CPU reference sampling remains a separate path.
 
+## Tiled wide grain
+
+Whole-frame renders keep the original Vulkan SPIR-V. Full-canvas tiled RGB16
+export uses a second entry built from the same GLSL source. It stores developed
+density, grain intermediates and the three high/low carry pairs on the GPU.
+Forward and reverse sweeps begin at the physical endpoints. The reverse sweep
+reads the f32 high words written by the forward sweep. The original axis order,
+mixed narrow FIR behavior and source-coordinate seeds remain in effect.
+
+Pages and two narrow-FIR work buffers are request-local and reused across steps.
+The density workspace allows up to 1 GiB per export for pages, carry and the FIR
+buffers. An over-budget plan or an allocation failure in the page set returns
+`OutputError::DeviceLimitExceeded`. The output is withheld if cancellation occurs
+between submissions. The tiled completion event reports
+`internal_cpu_density_readback_bytes`; final RGB16 download and the existing
+peak/coarse diffusion exchanges have distinct roles in the render.
+
+The checked-in carry SPIR-V is built with glslang 16.1.0:
+
+```sh
+glslangValidator -V --target-env vulkan1.1 -DEMULORA_IIR_CARRY=1 \
+  -o crates/emulora-shaders/vulkan/grain_iir_carry.spv \
+  crates/emulora-shaders/vulkan/grain_iir.comp
+```
+
+Omitting the define and writing to a scratch path reproduces the original
+`grain_iir.spv` byte for byte with that compiler.
+
 ## Verification
 
 Software Vulkan tests exercise repeated state use, accumulator clearing, changed

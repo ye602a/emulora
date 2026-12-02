@@ -259,6 +259,10 @@ impl WgpuBackend {
             options,
             region,
             |_, encoder, output| {
+                if tile.stage == TileStage::Density {
+                    let count = &tile.workspace.density_readback_bytes;
+                    count.set(count.get() + output.buffer.size());
+                }
                 Ok(self.stage_output_readback_in_workspace(
                     encoder,
                     output.buffer,
