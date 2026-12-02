@@ -11,6 +11,7 @@ workspace = true
 [features]
 default = ["wgpu-backend"]
 wgpu-backend = ["dep:wgpu"]
+parity-lab = ["wgpu-backend", "wgpu/dx12"]
 precision-f64 = ["emulora-math/precision-f64"]
 
 [dependencies]

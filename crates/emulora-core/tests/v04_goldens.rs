@@ -324,6 +324,199 @@ fn v03_vulkan_whole_and_tiled_rgb16() {
     );
 }
 
+#[cfg(all(feature = "parity-lab", target_os = "windows"))]
+#[test]
+#[ignore = "strict device and quality qualification; explicit DX12 and Vulkan hardware"]
+fn portable_recipes_dx12_vulkan_parity() {
+    use emulora_gpu::{Rgb16Image, wgpu};
+    let photo = fixture();
+    let mut backends = [wgpu::Backend::Vulkan, wgpu::Backend::Dx12].map(|api| {
+        let mut backend = WgpuBackend::new_portable_parity(api).expect("native adapter required");
+        let info = backend.compute_device().0.adapter_info();
+        assert_eq!(api, info.backend);
+        assert_eq!(info.device_type, wgpu::DeviceType::DiscreteGpu);
+        println!("portable adapter: {info:?}");
+        backend.configure_grain_reference(Some(GrainReference::new(
+            [0.997, -0.034, 0.3, 0.034, 0.997, -0.2],
+            [photo.width, photo.height],
+            photo.width,
+        )));
+        backend
+    });
+    let device_ids = backends.each_ref().map(|b| {
+        let info = b.compute_device().0.adapter_info();
+        (info.vendor, info.device, info.device_pci_bus_id)
+    });
+    assert_eq!(
+        device_ids[0], device_ids[1],
+        "compare APIs on the same physical adapter"
+    );
+    BackendProbe {
+        backend_id: "Metal",
+        status: "unverified_on_this_host",
+        adapter: None,
+        readback_rgb16: None,
+    }
+    .emit();
+
+    let mut failures = Vec::new();
+    let strict_release = std::env::var_os("EMULORA_STRICT_PARITY_RELEASE").is_some();
+    for (name, gray, gate, wide) in [
+        (
+            "portra-135-narrow",
+            false,
+            Some(GateFormat::FullFrame36),
+            false,
+        ),
+        (
+            "portra-135-wide",
+            false,
+            Some(GateFormat::FullFrame36),
+            true,
+        ),
+        (
+            "portra-120-wide",
+            false,
+            Some(GateFormat::Roll120 {
+                along_tenth_mm: 560,
+                across_tenth_mm: 420,
+            }),
+            true,
+        ),
+        ("trix-grade2", true, None, false),
+    ] {
+        let film = pipeline(gray, gate, wide);
+        let mut outputs: Vec<(Vec<f32>, Rgb16Image)> = Vec::new();
+        for (api, gpu) in backends.iter_mut().enumerate() {
+            let (density, whole, tiled) = film
+                .try_with_resident_color_params(&photo, |p, space| {
+                    let density = gpu.parity_pregrain_density(p, space).unwrap();
+                    let render = |gpu: &mut WgpuBackend, tiled| {
+                        gpu.configure_tiled_export(TiledExportConfig {
+                            soft_plane_limit_bytes: if tiled { 0 } else { u64::MAX },
+                            max_core_side: 37,
+                        });
+                        let (frame, receipt) = gpu
+                            .run_film_chain_rgb16_reported(p, space, Default::default(), None)
+                            .unwrap();
+                        assert_eq!(receipt.tiled, tiled);
+                        assert_eq!(receipt.internal_cpu_density_readback_bytes, 0);
+                        assert_eq!(receipt.wide_iir_carry, wide && tiled);
+                        frame
+                    };
+                    let whole = render(gpu, false);
+                    let tiled = render(gpu, true);
+                    (density, whole, tiled)
+                })
+                .unwrap()
+                .unwrap();
+            let [max, rms, seam] = code_metrics(&whole, &tiled, 37);
+            println!(
+                "{name} backend={} portable whole/tile max={max} rms={rms:.8} seam_rms={seam:.8}",
+                ["Vulkan", "DX12"][api]
+            );
+            if max > 1.0 || seam > 0.10 {
+                failures.push(format!("{name} backend {api} tile max={max}, seam={seam}"));
+            }
+            outputs.push((density, whole));
+        }
+        let [(vk, vk_rgb), (dx, dx_rgb)] = outputs.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(vk.len(), dx.len());
+        let mut density: Vec<_> = vk
+            .iter()
+            .zip(dx)
+            .map(|(a, b)| f64::from(*a - *b).abs())
+            .collect();
+        assert!(density.iter().all(|x| x.is_finite()));
+        density.sort_unstable_by(f64::total_cmp);
+        let max_d = *density.last().unwrap();
+        let p99_d = density[(density.len() - 1) * 99 / 100];
+        let rms_d = (density.iter().map(|v| v * v).sum::<f64>() / density.len() as f64).sqrt();
+        let [max, rms, _] = code_metrics(vk_rgb, dx_rgb, 37);
+        let mut codes: Vec<u16> = vk_rgb
+            .data
+            .iter()
+            .zip(&dx_rgb.data)
+            .map(|(a, b)| a.abs_diff(*b))
+            .collect();
+        codes.sort_unstable();
+        let p99 = codes[(codes.len() - 1) * 99 / 100];
+        println!(
+            "{name} DX12/Vulkan pregrain_max={max_d:.9} pregrain_rmse={rms_d:.9} pregrain_p99={p99_d:.9} RGB16_max={max} RGB16_p99={p99} RGB16_RMSE={rms:.7}"
+        );
+        let qualifies = p99_d <= 2e-4 && max <= 8.0 && p99 <= 2;
+        println!(
+            "{name} cross_api_status={}",
+            if qualifies {
+                "qualified_fixture"
+            } else {
+                "unqualified"
+            }
+        );
+        if !qualifies {
+            if name != "portra-135-narrow" || strict_release {
+                failures.push(format!(
+                    "{name} cross-api max={max}, p99={p99}, density_p99={p99_d}"
+                ));
+            }
+            // Isolate the existing narrow film-grain path with a no-grain
+            // control. The active-grain result above remains unqualified.
+            let mut control = film.clone();
+            control.params.film_render.grain.active = false;
+            for gpu in &mut backends {
+                gpu.configure_tiled_export(TiledExportConfig {
+                    soft_plane_limit_bytes: u64::MAX,
+                    max_core_side: 37,
+                });
+            }
+            let control_frames = backends.each_ref().map(|gpu| {
+                control
+                    .try_with_resident_color_params(&photo, |p, space| {
+                        gpu.run_film_chain_rgb16_in_color_space(p, space, Default::default(), None)
+                    })
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+            });
+            let [control_max, control_rms, _] =
+                code_metrics(&control_frames[0], &control_frames[1], 37);
+            println!(
+                "{name} diagnostic_no_grain RGB16_max={control_max} RGB16_RMSE={control_rms:.7}"
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[cfg(all(feature = "parity-lab", target_os = "windows"))]
+fn code_metrics(a: &emulora_gpu::Rgb16Image, b: &emulora_gpu::Rgb16Image, side: u32) -> [f64; 3] {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let mut max = 0;
+    let (mut total, mut seam, mut count) = (0.0, 0.0, 0);
+    for (i, (a1, b1)) in a.data.iter().zip(&b.data).enumerate() {
+        let diff = a1.abs_diff(*b1);
+        max = max.max(diff);
+        let square = f64::from(diff).powi(2);
+        total += square;
+        let x = (i as u32 / 3) % a.width;
+        let y = (i as u32 / 3) / a.width;
+        if ([x, y].into_iter().zip([a.width, a.height])).any(|(n, len)| {
+            let edge = ((n + side / 2) / side) * side;
+            edge > 0 && edge < len && n.abs_diff(edge) <= 16
+        }) {
+            seam += square;
+            count += 1;
+        }
+    }
+    [
+        f64::from(max),
+        (total / a.data.len() as f64).sqrt(),
+        (seam / count.max(1) as f64).sqrt(),
+    ]
+}
+
 #[test]
 fn a_host_can_still_exhaustively_match_legacy_output_error() {
     use emulora_gpu::OutputError::*;

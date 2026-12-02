@@ -18,6 +18,9 @@ mod layered_grain;
 mod work_image_tests;
 
 #[cfg(feature = "wgpu-backend")]
+#[path = "shared_halation.rs"]
+mod shared_halation;
+#[cfg(feature = "wgpu-backend")]
 #[path = "tiled.rs"]
 mod tiled;
 #[cfg(feature = "wgpu-backend")]
@@ -213,6 +216,8 @@ pub struct WgpuBackend {
     grain_reference: Option<GrainReference>,
     tiled_export: TiledExportConfig,
     density_workspace_budget: u64,
+    portable_iir: bool,
+    shared_halation: bool,
     work_images: std::sync::Mutex<WorkImageCache>,
     negative_cache: std::sync::Mutex<NegativeCache<wgpu::Buffer>>,
     /// Cache compiled compute pipelines keyed by shader source pointer.
@@ -254,6 +259,46 @@ impl WgpuBackend {
         );
 
         Some(Self::from_device(device, queue))
+    }
+
+    /// Opt-in lab device. Requests exactly the named native API, with no CPU,
+    /// backend or legacy-SPIR-V fallback.
+    #[cfg(feature = "parity-lab")]
+    pub fn new_portable_parity(api: wgpu::Backend) -> Result<Self, String> {
+        let backends = match api {
+            wgpu::Backend::Vulkan => wgpu::Backends::VULKAN,
+            wgpu::Backend::Dx12 => wgpu::Backends::DX12,
+            _ => return Err(format!("unverified parity backend {api:?}")),
+        };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .map_err(|e| e.to_string())?;
+        let info = adapter.get_info();
+        if info.backend != api || info.device_type == wgpu::DeviceType::Cpu {
+            return Err(format!("expected native {api:?}, got {info:?}"));
+        }
+        let mut descriptor = Self::device_descriptor(&adapter);
+        descriptor
+            .required_features
+            .remove(wgpu::Features::PASSTHROUGH_SHADERS);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| e.to_string())?;
+        let mut backend = Self::from_device(device, queue);
+        backend.portable_iir = true;
+        Ok(backend)
+    }
+
+    fn grain_iir_available(&self, grain: &crate::GrainGpuParams) -> bool {
+        if self.portable_iir {
+            return layered_grain::portable_sigmas_supported(grain);
+        }
+        grain_iir::supported_by(self.device.adapter_info().backend, self.device.features())
     }
 
     /// Device requirements for host applications embedding this compute engine.
@@ -355,6 +400,8 @@ impl WgpuBackend {
             grain_reference: None,
             tiled_export: TiledExportConfig::default(),
             density_workspace_budget: DEFAULT_DENSITY_WORKSPACE_BUDGET,
+            portable_iir: false,
+            shared_halation: false,
             work_images: std::sync::Mutex::new(WorkImageCache::default()),
             negative_cache: std::sync::Mutex::new(NegativeCache::default()),
             pipeline_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1113,14 +1160,16 @@ impl WgpuBackend {
         use emulora_math::precision::TransferFunction;
         use wgpu::util::DeviceExt;
         options.check_cancelled()?;
-        let (p, layers, tile) = match input {
-            FilmInput::Single(params) => (params, None, None),
-            FilmInput::Multiple(params, layers) => (params, Some(layers), None),
-            FilmInput::Tiled(params, tile) => (params, None, Some(tile)),
+        let (p, layers, tile, whole_halation) = match input {
+            FilmInput::Single(params) => (params, None, None, None),
+            FilmInput::SharedHalation(params, field) => (params, None, None, Some(field)),
+            FilmInput::Multiple(params, layers) => (params, Some(layers), None, None),
+            FilmInput::Tiled(params, tile) => (params, None, Some(tile), None),
         };
         let stage = tile.map_or(TileStage::Output, |t| t.stage);
+        let shared_halation = whole_halation.or_else(|| tile.and_then(|t| t.halation_field));
         let density_input = tile.and_then(|t| t.pixels.density());
-        let options = if layers.is_some() {
+        let options = if layers.is_some() || whole_halation.is_some() {
             FilmRenderOptions {
                 source: None,
                 isolate_photo_caches: true,
@@ -1191,9 +1240,9 @@ impl WgpuBackend {
         {
             return Err(OutputError::DeviceLimitExceeded);
         }
-        if p.grain.as_ref().is_some_and(layered_grain::requires_iir)
-            && !grain_iir::supported_by(self.device.adapter_info().backend, self.device.features())
-        {
+        if p.grain.as_ref().is_some_and(|grain| {
+            layered_grain::requires_iir(grain) && !self.grain_iir_available(grain)
+        }) {
             // Reject unsupported rendering before changing cache state or
             // encoding work. The narrow FIR and legacy grain paths need no IIR.
             return Err(OutputError::UnsupportedGrainIir);
@@ -2003,7 +2052,18 @@ impl WgpuBackend {
         // accumulator. None of this is touched when `p.halation` is `None`.
         let develop =
             filming_state.is_some() && !matches!(stage, TileStage::Peak | TileStage::CameraGrid);
-        let halation_state = p.halation.as_ref().filter(|_| develop).map(|hp| {
+        let mut halation = p.halation.filter(|_| develop);
+        if (shared_halation.is_some() || matches!(stage, TileStage::HalationGrid(_)))
+            && let Some(hp) = &mut halation
+        {
+            // Retain the full-resolution near scatter and stage ordering.
+            hp.halation_n_bounces = 0;
+            hp.halation_renormalize = false;
+            if hp.scatter_amount == 0.0 {
+                halation = None;
+            }
+        }
+        let halation_state = halation.as_ref().map(|hp| {
             build_halation_state(&self.device, hp, width, height, &buf_a, &buf_b, self, tile)
         });
 
@@ -2165,6 +2225,10 @@ impl WgpuBackend {
                         Ok(())
                     })?;
                 }
+                if let Some(field) = shared_halation {
+                    let origin = tile.map_or([0, 0], |t| t.eval.origin);
+                    field.encode(self, encoder, [width, height], origin, &buf_b);
+                }
                 if detailed {
                     *wait_ms += checkpoint(encoder)?;
                     options.check_cancelled()?;
@@ -2210,6 +2274,26 @@ impl WgpuBackend {
                 }
             } else {
                 encode_linear_exposure(&mut encoder, &mut stage_wait_ms)?;
+            }
+            if let TileStage::HalationGrid(stride) = stage {
+                let (grid, [width, height]) = self.encode_diffusion_grid(
+                    &mut encoder,
+                    &buf_b,
+                    tile.unwrap(),
+                    region.unwrap(),
+                    stride,
+                );
+                return self.finish_tiled_stage(
+                    encoder,
+                    options,
+                    FilmOutput {
+                        buffer: &grid,
+                        width,
+                        height,
+                        cctf_encoding: false,
+                    },
+                    (consume, finish),
+                );
             }
             // ── DIR couplers state ────────────────────────────────────────────
             // Allocated lazily when the DIR stage is active. Reads buf_a
@@ -3697,7 +3781,14 @@ fn build_diffusion_state(
     let small = tile.map_or([plan.small_w, plan.small_h], |_| {
         [width.div_ceil(plan.d), height.div_ceil(plan.d)]
     });
-    let blur = build_diffusion_blur(device, plan, small, backend, tile.map(|t| t.workspace));
+    let blur = build_diffusion_blur(
+        device,
+        plan,
+        small,
+        backend,
+        tile.map(|t| t.workspace),
+        None,
+    );
     let downsample = build_diffusion_downsample(
         backend,
         [width, height],
@@ -3881,6 +3972,7 @@ fn build_diffusion_blur(
     [small_w, small_h]: [u32; 2],
     backend: &WgpuBackend,
     workspace: Option<&tiled::TileWorkspace>,
+    area: Option<wgpu::Buffer>,
 ) -> DiffusionBlurState {
     use wgpu::util::DeviceExt;
     let n_small = (small_w as usize) * (small_h as usize);
@@ -3905,7 +3997,7 @@ fn build_diffusion_blur(
             mapped_at_creation: false,
         })
     };
-    let small_in = mk("diff_small_in", small_bytes);
+    let small_in = area.unwrap_or_else(|| mk("diff_small_in", small_bytes));
     let small_mid = mk("diff_small_mid", small_bytes);
     let small_out = mk("diff_small_out", small_bytes);
     let small_acc = mk("diff_small_acc", small_bytes);

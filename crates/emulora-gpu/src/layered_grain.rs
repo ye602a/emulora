@@ -41,6 +41,13 @@ fn uses_iir(sigmas: &[f32; 3]) -> bool {
     sigmas.iter().any(|s| *s >= 3.0)
 }
 
+pub(super) fn portable_sigmas_supported(gp: &crate::GrainGpuParams) -> bool {
+    steps(gp).into_iter().all(|step| match step {
+        Step::Blur { sigmas, .. } => sigmas.into_iter().all(|sigma| sigma <= 260.0),
+        _ => true,
+    })
+}
+
 pub(super) fn requires_iir(gp: &crate::GrainGpuParams) -> bool {
     GrainBlurPlan::new(gp).is_some_and(|plan| plan.requires_iir())
 }

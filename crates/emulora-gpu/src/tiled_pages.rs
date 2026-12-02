@@ -86,7 +86,7 @@ impl GpuPages {
     }
 }
 
-fn copy_rgb(
+pub(super) fn copy_rgb(
     backend: &WgpuBackend,
     encoder: &mut wgpu::CommandEncoder,
     (source, from): (&wgpu::Buffer, Rect),
