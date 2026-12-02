@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
+parity-lab = ["emulora-gpu/parity-lab"]
 precision-f64 = [
     "emulora-math/precision-f64",
     "emulora-gpu/precision-f64",

@@ -1,4 +1,5 @@
 //! Full-resolution tiled RGB16 export on the host's existing GPU.
+use super::shared_halation::SharedHalationField;
 use super::*;
 use crate::{DiffusionGpuPlan, FilmChainParams};
 use emulora_math::colorspace::RgbColorSpace;
@@ -205,6 +206,7 @@ impl TileWorkspace {
 pub(super) enum TileStage {
     Peak,
     CameraGrid,
+    HalationGrid(u32),
     Density,
     EnlargerGrid,
     Output,
@@ -237,6 +239,7 @@ pub(super) struct Tile<'a> {
     pub pixels: TilePixels<'a>,
     pub peak: Option<f32>,
     pub camera_field: Option<&'a DiffusionField<'a>>,
+    pub halation_field: Option<&'a SharedHalationField>,
     pub enlarger_field: Option<&'a DiffusionField<'a>>,
     pub workspace: &'a TileWorkspace,
 }
@@ -287,7 +290,12 @@ pub(super) struct Dependencies {
 }
 
 impl Dependencies {
-    fn new(p: &FilmChainParams<'_>, stage: TileStage, density_input: bool) -> Self {
+    pub(super) fn new(
+        p: &FilmChainParams<'_>,
+        stage: TileStage,
+        density_input: bool,
+        shared_halation: bool,
+    ) -> Self {
         let mut out = Self { halo: 0 };
         if matches!(stage, TileStage::Peak | TileStage::CameraGrid) {
             return out;
@@ -305,7 +313,10 @@ impl Dependencies {
             if let Some(h) = p.halation {
                 let scatter =
                     fir_blur_radius(h.scatter_core_px).max(fir_blur_radius(h.scatter_tail_px));
-                let halation = if h.halation_n_bounces > 0 {
+                let halation = if !shared_halation
+                    && !matches!(stage, TileStage::HalationGrid(_))
+                    && h.halation_n_bounces > 0
+                {
                     fir_blur_radius(
                         h.halation_first_sigma_px * (h.halation_n_bounces as f32).sqrt(),
                     )
@@ -313,6 +324,9 @@ impl Dependencies {
                     0
                 };
                 out.halo += scatter + halation;
+            }
+            if matches!(stage, TileStage::HalationGrid(_)) {
+                return out;
             }
             if let Some(dir) = &p.dir_couplers {
                 out.halo += fir_blur_radius(dir.diffusion_size_px)
@@ -342,9 +356,9 @@ impl Dependencies {
     }
 }
 
-pub(super) struct DiffusionField<'a> {
-    plan: &'a DiffusionGpuPlan,
-    values: Vec<f32>,
+pub(super) struct DiffusionField<'a, Samples = Vec<f32>> {
+    pub(super) plan: Cow<'a, DiffusionGpuPlan>,
+    pub(super) values: Samples,
 }
 
 impl DiffusionField<'_> {
@@ -376,7 +390,7 @@ impl DiffusionField<'_> {
             backend,
             tile.eval.size,
             low.size,
-            self.plan,
+            &self.plan,
             &input,
             target,
             Some((tile.eval.origin, low.origin)),
@@ -386,9 +400,11 @@ impl DiffusionField<'_> {
 }
 
 struct DiffusionScan<'a> {
+    counters: &'a TileWorkspace,
     stage: TileStage,
     peak: Option<f32>,
     camera: Option<&'a DiffusionField<'a>>,
+    halation: Option<&'a SharedHalationField>,
     density: Option<&'a GpuPages>,
 }
 
@@ -428,6 +444,51 @@ impl WgpuBackend {
             }
             side /= 2;
         }
+    }
+
+    pub(super) fn tile_side_for_stage(
+        &self,
+        p: &FilmChainParams<'_>,
+        stage: TileStage,
+        density: bool,
+        grid_pixels: u64,
+    ) -> Result<u32, OutputError> {
+        let size = canvas(p);
+        let boost = !density && p.highlight_boost.is_some();
+        let shared = grid_pixels != 0;
+        let deps = Dependencies::new(p, stage, density, shared);
+        let side = self.tile_side(size, &deps, boost)?;
+        if !shared || density {
+            return Ok(side);
+        }
+
+        // Budget the persistent coarse field against the old expanded apron.
+        // Six RGB planes account for input, film scratch and output staging.
+        // This chooses a larger core only when the saved apron makes room.
+        let legacy_stage = if matches!(stage, TileStage::HalationGrid(_)) {
+            TileStage::Output
+        } else {
+            stage
+        };
+        let old = Dependencies::new(p, legacy_stage, density, false);
+        let Ok(baseline) = self.tile_side(size, &old, boost) else {
+            return Ok(side);
+        };
+        let pixels = |core: u32, halo: u32| {
+            let [w, h] = size.map(|n| n.min(core.saturating_add(halo.saturating_mul(2))));
+            u64::from(w) * u64::from(h)
+        };
+        let area_budget = pixels(baseline, old.halo).saturating_sub(grid_pixels.div_ceil(6));
+        let (mut lo, mut hi) = (baseline.min(side), side);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if pixels(mid, deps.halo) <= area_budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(lo)
     }
 
     pub(super) fn encode_diffusion_grid(
@@ -474,7 +535,12 @@ impl WgpuBackend {
         let size = canvas(p);
         let small = [plan.small_w, plan.small_h];
         let workspace = TileWorkspace::default();
-        let deps = Dependencies::new(p, scan.stage, scan.density.is_some());
+        let deps = Dependencies::new(
+            p,
+            scan.stage,
+            scan.density.is_some(),
+            scan.halation.is_some(),
+        );
         let boost = scan.density.is_none() && p.highlight_boost.is_some();
         let side = self.tile_side(size, &deps, boost)?;
         let mut area = vec![0.0; output_channel_count(small[0], small[1])? as usize];
@@ -499,6 +565,7 @@ impl WgpuBackend {
                 },
                 peak: scan.peak,
                 camera_field: scan.camera,
+                halation_field: scan.halation,
                 enlarger_field: None,
                 workspace: &workspace,
             };
@@ -513,7 +580,8 @@ impl WgpuBackend {
         for core in tiles(small, side) {
             options.check_cancelled()?;
             let eval = core.expand(small, radius);
-            let blur = build_diffusion_blur(&self.device, plan, eval.size, self, Some(&workspace));
+            let blur =
+                build_diffusion_blur(&self.device, plan, eval.size, self, Some(&workspace), None);
             self.queue.write_buffer(
                 &blur.small_in,
                 0,
@@ -532,35 +600,26 @@ impl WgpuBackend {
             let block = self.read_tile_buffer(encoder, &crop, &workspace, options)?;
             core.write(&mut values, small[0], &block);
         }
-        Ok(DiffusionField { plan, values })
+        scan.counters.internal_readback_bytes.set(
+            scan.counters.internal_readback_bytes.get() + workspace.internal_readback_bytes.get(),
+        );
+        Ok(DiffusionField {
+            plan: Cow::Borrowed(plan),
+            values,
+        })
     }
 
-    pub(super) fn tiled_rgb16(
+    pub(super) fn prepare_tiled_front<'a>(
         &self,
-        p: &FilmChainParams<'_>,
+        p: &'a FilmChainParams<'_>,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
-    ) -> Result<(Rgb16Image, Rgb16Execution), OutputError> {
-        options.check_cancelled()?;
-        crate::output::validate_rgb_image(p.image)?;
+        workspace: &TileWorkspace,
+    ) -> Result<(Option<f32>, Option<DiffusionField<'a>>), OutputError> {
         let size = canvas(p);
-        let channels = output_channel_count(size[0], size[1])? as usize;
-        let options = FilmRenderOptions {
-            source: None,
-            isolate_photo_caches: true,
-            ..options
-        };
-        let wide_grain = p.grain.as_ref().filter(|g| layered_grain::requires_iir(g));
-        if wide_grain.is_some()
-            && !grain_iir::supported_by(self.device.adapter_info().backend, self.device.features())
-        {
-            return Err(OutputError::UnsupportedGrainIir);
-        }
-        tracing::debug!(canvas = ?size, negative_cache = "bypassed_tiled", "tiled RGB16 export");
-        let workspace = TileWorkspace::default();
         let mut peak = None;
         if p.highlight_boost.is_some() {
-            let deps = Dependencies::new(p, TileStage::Peak, false);
+            let deps = Dependencies::new(p, TileStage::Peak, false, false);
             let side = self.tile_side(size, &deps, true)?;
             let mut maximum = f32::MIN;
             for eval in tiles(size, side) {
@@ -572,8 +631,9 @@ impl WgpuBackend {
                     stage: TileStage::Peak,
                     peak: None,
                     camera_field: None,
+                    halation_field: None,
                     enlarger_field: None,
-                    workspace: &workspace,
+                    workspace,
                 };
                 let values = self.read_tile_f32(p, space, options, &tile, None)?;
                 maximum = maximum.max(values[0]);
@@ -593,13 +653,42 @@ impl WgpuBackend {
                     options,
                     DiffusionScan {
                         stage: TileStage::CameraGrid,
+                        counters: workspace,
                         peak,
                         camera: None,
+                        halation: None,
                         density: None,
                     },
                 )
             })
             .transpose()?;
+        Ok((peak, camera_field))
+    }
+
+    pub(super) fn tiled_rgb16(
+        &self,
+        p: &FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<(Rgb16Image, Rgb16Execution), OutputError> {
+        options.check_cancelled()?;
+        crate::output::validate_rgb_image(p.image)?;
+        let size = canvas(p);
+        let channels = output_channel_count(size[0], size[1])? as usize;
+        let options = FilmRenderOptions {
+            source: None,
+            isolate_photo_caches: true,
+            ..options
+        };
+        let wide_grain = p.grain.as_ref().filter(|g| layered_grain::requires_iir(g));
+        if wide_grain.is_some_and(|grain| !self.grain_iir_available(grain)) {
+            return Err(OutputError::UnsupportedGrainIir);
+        }
+        tracing::debug!(canvas = ?size, negative_cache = "bypassed_tiled", "tiled RGB16 export");
+        let workspace = TileWorkspace::default();
+        let (peak, camera_field) = self.prepare_tiled_front(p, space, options, &workspace)?;
+        let halation_field =
+            self.build_shared_halation(p, space, options, peak, camera_field.as_ref())?;
         let density = if let Some(grain) = wide_grain {
             let reference = self
                 .grain_reference
@@ -610,8 +699,15 @@ impl WgpuBackend {
                 })
                 .unwrap_or_default();
             let grain = layered_grain::TiledGrain::new(self, grain, size, reference, options)?;
-            let deps = Dependencies::new(p, TileStage::Density, false);
-            let side = self.tile_side(size, &deps, p.highlight_boost.is_some())?;
+            let deps = Dependencies::new(p, TileStage::Density, false, halation_field.is_some());
+            let side = self.tile_side_for_stage(
+                p,
+                TileStage::Density,
+                false,
+                halation_field
+                    .as_ref()
+                    .map_or(0, SharedHalationField::grid_pixels),
+            )?;
             for core in tiles(size, side) {
                 options.check_cancelled()?;
                 let eval = core.expand(size, deps.halo);
@@ -622,6 +718,7 @@ impl WgpuBackend {
                     stage: TileStage::Density,
                     peak,
                     camera_field: camera_field.as_ref(),
+                    halation_field: halation_field.as_ref(),
                     enlarger_field: None,
                     workspace: &workspace,
                 };
@@ -656,18 +753,28 @@ impl WgpuBackend {
                     options,
                     DiffusionScan {
                         stage: TileStage::EnlargerGrid,
+                        counters: &workspace,
                         peak,
                         camera: camera_field.as_ref(),
+                        halation: halation_field.as_ref(),
                         density: density.as_ref(),
                     },
                 )
             })
             .transpose()?;
-        let deps = Dependencies::new(p, TileStage::Output, density.is_some());
-        let side = self.tile_side(
-            size,
-            &deps,
-            p.highlight_boost.is_some() && density.is_none(),
+        let deps = Dependencies::new(
+            p,
+            TileStage::Output,
+            density.is_some(),
+            halation_field.is_some(),
+        );
+        let side = self.tile_side_for_stage(
+            p,
+            TileStage::Output,
+            density.is_some(),
+            halation_field
+                .as_ref()
+                .map_or(0, SharedHalationField::grid_pixels),
         )?;
         let mut data = vec![0; channels];
         for core in tiles(size, side) {
@@ -683,6 +790,7 @@ impl WgpuBackend {
                 stage: TileStage::Output,
                 peak,
                 camera_field: camera_field.as_ref(),
+                halation_field: halation_field.as_ref(),
                 enlarger_field: enlarger_field.as_ref(),
                 workspace: &workspace,
             };

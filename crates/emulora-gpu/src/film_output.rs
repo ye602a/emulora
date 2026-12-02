@@ -58,6 +58,40 @@ impl WgpuBackend {
         Ok(self.read_film_rgb16_reported(p, space, options, region)?)
     }
 
+    /// Read the pre-grain density stage for the explicit cross-backend fixture.
+    #[cfg(feature = "parity-lab")]
+    pub fn parity_pregrain_density(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+    ) -> Result<Vec<f32>, OutputError> {
+        crate::output::validate_rgb_image(p.image)?;
+        let eval = tiled::Rect {
+            origin: [0, 0],
+            size: tiled::canvas(p),
+        };
+        let samples = tiled::read_source(p, eval);
+        self.read_tile_f32(
+            p,
+            space,
+            FilmRenderOptions {
+                isolate_photo_caches: true,
+                ..Default::default()
+            },
+            &Tile {
+                eval,
+                stage: TileStage::Density,
+                pixels: tiled::TilePixels::Source(&samples),
+                peak: None,
+                camera_field: None,
+                halation_field: None,
+                enlarger_field: None,
+                workspace: &TileWorkspace::default(),
+            },
+            None,
+        )
+    }
+
     pub fn run_film_chain_with_options(
         &self,
         p: &crate::FilmChainParams<'_>,
@@ -193,8 +227,25 @@ impl WgpuBackend {
         if self.plans_tiled_rgb16(tiled::canvas(p), p.highlight_boost.is_some(), region) {
             return self.tiled_rgb16(p, space, options);
         }
-        let image = self.read_rgb16_input(FilmInput::Single(p), space, options, region)?;
-        Ok((image, Rgb16Execution::default()))
+        let workspace = TileWorkspace::default();
+        let halo = if self.shared_halation_stride(p).is_some() {
+            crate::output::validate_rgb_image(p.image)?;
+            let (peak, camera) = self.prepare_tiled_front(p, space, options, &workspace)?;
+            self.build_shared_halation(p, space, options, peak, camera.as_ref())?
+        } else {
+            None
+        };
+        let input = halo
+            .as_ref()
+            .map_or(FilmInput::Single(p), |f| FilmInput::SharedHalation(p, f));
+        let image = self.read_rgb16_input(input, space, options, region)?;
+        Ok((
+            image,
+            Rgb16Execution {
+                internal_cpu_readback_bytes: workspace.internal_readback_bytes.get(),
+                ..Rgb16Execution::default()
+            },
+        ))
     }
 
     pub(super) fn read_rgb16_input(

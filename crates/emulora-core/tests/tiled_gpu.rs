@@ -477,3 +477,191 @@ fn wide_iir_12mp_has_no_density_readback() {
     let actual = actual.unwrap();
     compare(&reference, &actual, progress.check_readback(true, &actual));
 }
+
+fn wide_halation_fixture(photo: &ImageBuf) -> Pipeline {
+    let mut recipe = pipeline(false, GateFormat::FullFrame36, RollAxis::Horizontal, false);
+    let p = &mut recipe.params;
+    p.border_135 = None;
+    p.camera.auto_exposure = false;
+    p.camera.diffusion_filter.active = false;
+    p.enlarger.diffusion_filter.active = false;
+    p.film_render.dir_couplers.active = false;
+    p.film_render.grain.active = false;
+    p.film_render.glare.active = false;
+    p.print_render.glare.active = false;
+    p.scanner.lens_blur = 0.0;
+    p.scanner.unsharp_mask = [0.0; 2];
+    let pitch = emulora_core::stages::filming::pixel_size_um(
+        p.camera.film_format_mm,
+        photo.width,
+        photo.height,
+    );
+    let h = &mut p.film_render.halation;
+    h.active = true;
+    h.boost_ev = 0.0;
+    h.halation_first_sigma_um = [52.0 * f64::from(pitch); 3];
+    h.halation_spatial_scale = 1.0;
+    h.halation_strength = [0.07, 0.025, 0.005];
+    h.halation_n_bounces = 2;
+    h.halation_bounce_decay = 0.5;
+    recipe
+}
+
+fn selected_halo(gpu: &WgpuBackend, p: &Pipeline, source: &ImageBuf) -> Option<u32> {
+    p.try_with_resident_color_params(source, |p, _| gpu.shared_halation_stride(p))
+        .unwrap()
+        .unwrap()
+}
+
+fn render_halation(
+    gpu: &WgpuBackend,
+    recipe: &Pipeline,
+    source: &ImageBuf,
+) -> Result<(Rgb16Image, emulora_gpu::wgpu_backend::Rgb16Execution), OutputRequestError> {
+    recipe
+        .try_with_resident_color_params(source, |p, space| {
+            gpu.run_film_chain_rgb16_reported(p, space, Default::default(), None)
+        })?
+        .expect("spectral halo fixture")
+}
+
+#[test]
+fn shared_halation_uses_one_phase_across_odd_tiles_and_keeps_small_aprons() {
+    let Some(mut gpu) = backend() else { return };
+    let source = fixture(467, 359);
+    let recipe = wide_halation_fixture(&source);
+    gpu.configure_shared_halation(true);
+    configure(&mut gpu, false, 127);
+    assert_eq!(selected_halo(&gpu, &recipe, &source), Some(4));
+    let mut narrow = recipe.clone();
+    narrow.params.film_render.halation.halation_first_sigma_um = [65.0; 3];
+    assert_eq!(selected_halo(&gpu, &narrow, &source), None);
+    let (whole, whole_report) = render_halation(&gpu, &recipe, &source).unwrap();
+    assert!(!whole_report.tiled);
+    for side in [83, 127] {
+        configure(&mut gpu, true, side);
+        let (tiles, report) = render_halation(&gpu, &recipe, &source).unwrap();
+        assert!(report.tiled);
+        assert_eq!(report.internal_cpu_readback_bytes, 0);
+        compare(&whole, &tiles, side);
+    }
+}
+
+#[test]
+#[ignore = "12 and 24 MP real Vulkan cost gate; run explicitly"]
+fn shared_halation_12_and_24_mp_cost_and_seams() {
+    use std::time::{Duration, Instant};
+
+    for [w, h] in [[4001, 2999], [6001, 3999]] {
+        let source = fixture(w, h);
+        let recipe = wide_halation_fixture(&source);
+        let mut gpu = WgpuBackend::new().expect("Vulkan hardware required");
+        let info = gpu.compute_device().0.adapter_info();
+        println!("{w}x{h} adapter={info:?}");
+        assert_eq!(info.device_type, emulora_gpu::wgpu::DeviceType::DiscreteGpu);
+        let mut stats = Vec::new();
+        let mut outputs = Vec::new();
+        for shared in [false, true] {
+            configure(&mut gpu, true, 768);
+            gpu.configure_shared_halation(shared);
+            let stride = selected_halo(&gpu, &recipe, &source);
+            assert_eq!(stride, shared.then_some(4));
+            drop(render_halation(&gpu, &recipe, &source).unwrap().0);
+            let device = gpu.compute_device().0;
+            let poll_peak = || {
+                device
+                    .generate_allocator_report()
+                    .expect("Vulkan allocator report")
+            };
+            let start_report = poll_peak();
+            let stop = AtomicBool::new(false);
+            let (last, times, peak) = std::thread::scope(|scope| {
+                let sampler = scope.spawn(|| {
+                    let mut peak = [0u64; 2];
+                    while !stop.load(Ordering::Acquire) {
+                        let current = poll_peak();
+                        peak[0] = peak[0].max(current.total_allocated_bytes);
+                        peak[1] = peak[1].max(current.total_reserved_bytes);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    peak
+                });
+                let mut last = None;
+                let mut times = Vec::new();
+                let result = (0..3).try_for_each(|_| {
+                    drop(last.take());
+                    let start = Instant::now();
+                    last = Some(render_halation(&gpu, &recipe, &source)?.0);
+                    times.push(start.elapsed().as_secs_f64() * 1000.0);
+                    Ok::<(), OutputRequestError>(())
+                });
+                stop.store(true, Ordering::Release);
+                let peak = sampler.join().unwrap();
+                result.unwrap();
+                (last.unwrap(), times, peak)
+            });
+            let mut sorted = times;
+            sorted.sort_by(f64::total_cmp);
+            println!(
+                "{w}x{h} shared={shared} stride={stride:?} samples_ms={sorted:.2?} p50_ms={:.2} peak_live_bytes={} peak_reserved_bytes={} baseline_live_bytes={}",
+                sorted[1], peak[0], peak[1], start_report.total_allocated_bytes
+            );
+            stats.push((sorted[1], peak[0]));
+            outputs.push(last);
+        }
+        let tiled = outputs.pop().unwrap();
+        let apron = outputs.pop().unwrap();
+        let (max, squares) =
+            apron
+                .data
+                .iter()
+                .zip(&tiled.data)
+                .fold((0, 0.0), |(max, squares), (a, b)| {
+                    let d = a.abs_diff(*b);
+                    (max.max(d), squares + f64::from(d).powi(2))
+                });
+        println!(
+            "{w}x{h} apron/shared model delta RGB16_max={max} RMSE={:.7}",
+            (squares / tiled.data.len() as f64).sqrt()
+        );
+        drop(apron);
+        let progress = Arc::new(TileProgress::default());
+        let (sample, _) = tracing::subscriber::with_default(
+            TileObserver {
+                progress: Arc::clone(&progress),
+                cancel_at: None,
+            },
+            || render_halation(&gpu, &recipe, &source).unwrap(),
+        );
+        let side = progress.check_readback(false, &sample);
+        assert_eq!(sample, tiled);
+        drop(sample);
+        configure(&mut gpu, false, 768);
+        let start = Instant::now();
+        let whole = render_halation(&gpu, &recipe, &source).unwrap().0;
+        println!(
+            "{w}x{h} shared_whole_ms={:.2}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        compare(&whole, &tiled, side);
+        // P2 is a 24+ MP product cost gate. At 12 MP retain the timing
+        // control and require a live-memory win; the measured time can trade
+        // off against memory because the shared prepass has a fixed cost.
+        if w == 6001 {
+            assert!(
+                stats[1].0 < stats[0].0,
+                "24 MP elapsed time regression: {stats:?}"
+            );
+        } else {
+            assert!(
+                stats[1].1 < stats[0].1,
+                "12 MP live-peak regression: {stats:?}"
+            );
+        }
+        // A speed win may trade memory, but a >20% live peak increase fails the gate.
+        assert!(
+            stats[1].1 <= stats[0].1 + stats[0].1 / 5,
+            "GPU live peak regression: {stats:?}"
+        );
+    }
+}

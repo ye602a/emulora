@@ -14,6 +14,27 @@ pub(super) fn supported_by(backend: wgpu::Backend, features: wgpu::Features) -> 
 fn pipeline(backend: &WgpuBackend, segmented: bool) -> CachedPipelineRef {
     const SPIRV: &[u8] = include_bytes!("../../emulora-shaders/vulkan/grain_iir.spv");
     const CARRY: &[u8] = include_bytes!("../../emulora-shaders/vulkan/grain_iir_carry.spv");
+    if backend.portable_iir {
+        let shader = if segmented {
+            concat!(
+                include_str!("../../emulora-shaders/wgsl/grain_iir_state.wgsl"),
+                include_str!("../../emulora-shaders/wgsl/grain_iir_segment.wgsl")
+            )
+        } else {
+            concat!(
+                include_str!("../../emulora-shaders/wgsl/grain_iir_state.wgsl"),
+                include_str!("../../emulora-shaders/wgsl/grain_iir_axes.wgsl")
+            )
+        };
+        let types = [
+            wgpu::BufferBindingType::Uniform,
+            wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: false },
+            wgpu::BufferBindingType::Storage { read_only: true },
+            wgpu::BufferBindingType::Storage { read_only: false },
+        ];
+        return backend.cached_pipeline(shader, &types[..4 + usize::from(segmented)]);
+    }
     let spirv = if segmented { CARRY } else { SPIRV };
     assert!(
         supported_by(
@@ -146,7 +167,7 @@ pub(super) fn append_pass(
         contents: bytemuck::cast_slice(&meta),
         usage: wgpu::BufferUsages::UNIFORM,
     });
-    let cb = coefficient_buffer(device, sigmas);
+    let cb = coefficient_buffer(device, sigmas, backend.portable_iir);
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("grain_iir"),
         layout: &shader.layout,
@@ -181,11 +202,29 @@ pub(super) fn append_pass(
     ));
 }
 
-fn coefficient_buffer(device: &wgpu::Device, sigmas: [f32; 3]) -> wgpu::Buffer {
+// Solve the real pole as a distance from one to avoid cancellation near DC.
+fn factor([g, a, b, c]: [f64; 4]) -> [f64; 4] {
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..60 {
+        let x = (lo + hi) * 0.5;
+        let value = g + x * ((-3.0 + 2.0 * a + b) + x * ((3.0 - a) - x));
+        if value > 0.0 {
+            lo = x;
+        } else {
+            hi = x;
+        }
+    }
+    let gain = (lo + hi) * 0.5;
+    let rho_squared = c / (1.0 - gain);
+    [gain, rho_squared, g / gain, 0.0]
+}
+
+fn coefficient_buffer(device: &wgpu::Device, sigmas: [f32; 3], portable: bool) -> wgpu::Buffer {
     let mut pairs = Vec::with_capacity(24);
     for sigma in sigmas {
         for value in if sigma >= 3.0 {
-            coefficients(sigma as f64)
+            let c = coefficients(sigma as f64);
+            if portable { factor(c) } else { c }
         } else {
             [1.0, 0.0, 0.0, 0.0]
         } {
@@ -212,7 +251,7 @@ impl<'a> SegmentPipeline<'a> {
         Self {
             backend,
             shader: pipeline(backend, true),
-            coefficients: coefficient_buffer(&backend.device, sigmas),
+            coefficients: coefficient_buffer(&backend.device, sigmas, backend.portable_iir),
             enabled: sigmas.map(|sigma| u32::from(sigma >= 3.0)),
         }
     }
@@ -417,6 +456,220 @@ mod tests {
             .expect("GPU work completion");
         rx.recv().unwrap().unwrap();
         bytemuck::cast_slice(&slice.get_mapped_range().expect("completed buffer mapping")).to_vec()
+    }
+
+    #[cfg(all(feature = "parity-lab", target_os = "windows"))]
+    fn axial_power(signal: &[f32], length: usize) -> Vec<f64> {
+        (0..=length / 2)
+            .map(|f| {
+                let omega = std::f64::consts::TAU * f as f64 / length as f64;
+                let (re, im) =
+                    signal
+                        .iter()
+                        .step_by(3)
+                        .enumerate()
+                        .fold((0.0, 0.0), |(re, im), (x, &v)| {
+                            let (sin, cos) = (x as f64 * omega).sin_cos();
+                            (re + f64::from(v) * cos, im + f64::from(v) * sin)
+                        });
+                re * re + im * im
+            })
+            .collect()
+    }
+
+    #[cfg(all(feature = "parity-lab", target_os = "windows"))]
+    fn round_aperture_power(length: usize, pitch_um: f64) -> Vec<f64> {
+        // The 48 um circular aperture is discretized by pixel coverage.
+        // Symmetry gives a separable cosine sum for its 2-D DFT.
+        let radius = 24.0 / pitch_um;
+        let extent = radius.ceil() as usize + 1;
+        let weights: Vec<Vec<f64>> = (0..extent)
+            .map(|x| {
+                (0..extent)
+                    .map(|y| {
+                        let mut hits = 0;
+                        for sx in 0..16 {
+                            for sy in 0..16 {
+                                let dx = x as f64 + (sx as f64 + 0.5) / 16.0 - 0.5;
+                                let dy = y as f64 + (sy as f64 + 0.5) / 16.0 - 0.5;
+                                hits += usize::from(dx * dx + dy * dy <= radius * radius);
+                            }
+                        }
+                        (hits * if x == 0 { 1 } else { 2 } * if y == 0 { 1 } else { 2 }) as f64
+                    })
+                    .collect()
+            })
+            .collect();
+        let count: f64 = weights.iter().flatten().sum();
+        let cosines: Vec<Vec<f64>> = (0..=length / 2)
+            .map(|f| {
+                (0..extent)
+                    .map(|x| (std::f64::consts::TAU * (f * x) as f64 / length as f64).cos())
+                    .collect()
+            })
+            .collect();
+        let mut power = Vec::with_capacity(cosines.len().pow(2));
+        for cy in &cosines {
+            let by_x: Vec<f64> = weights
+                .iter()
+                .map(|row| row.iter().zip(cy).map(|(a, b)| a * b).sum())
+                .collect();
+            for cx in &cosines {
+                let amplitude = by_x.iter().zip(cx).map(|(a, b)| a * b).sum::<f64>() / count;
+                power.push(amplitude * amplitude);
+            }
+        }
+        power
+    }
+
+    #[cfg(all(feature = "parity-lab", target_os = "windows"))]
+    fn aperture_metrics(
+        actual: &[f64],
+        expected: &[f64],
+        aperture: &[f64],
+        sigma: f32,
+    ) -> [f64; 3] {
+        let n = expected.len();
+        let mut sums = [0.0; 4];
+        let mut bands = [[0.0; 2]; 6];
+        for (y, (ay, ey)) in actual.iter().zip(expected).enumerate() {
+            for (x, (ax, ex)) in actual.iter().zip(expected).enumerate() {
+                let w = aperture[y * n + x];
+                let a = ay * ax * w;
+                let b = ey * ex * w;
+                let copies = if x == 0 { 1.0 } else { 2.0 } * if y == 0 { 1.0 } else { 2.0 };
+                sums[0] += copies * a;
+                sums[1] += copies * b;
+                sums[2] += copies * (a - b).powi(2);
+                sums[3] += copies * b * b;
+                let radial =
+                    ((x * x + y * y) as f64).sqrt() * f64::from(sigma) / (2 * n - 1) as f64;
+                let band = [0.125, 0.25, 0.5, 1.0, 2.0].partition_point(|&limit| limit <= radial);
+                bands[band][0] += copies * a;
+                bands[band][1] += copies * b;
+            }
+        }
+        let worst_band = bands
+            .into_iter()
+            .filter(|b| b[1] >= sums[1] * 0.01)
+            .map(|b| (b[0] / b[1] - 1.0).abs())
+            .fold(0.0, f64::max);
+        [
+            (sums[2] / sums[3]).sqrt(),
+            ((sums[0] / sums[1]).sqrt() - 1.0).abs(),
+            worst_band,
+        ]
+    }
+
+    #[cfg(all(feature = "parity-lab", target_os = "windows"))]
+    #[test]
+    #[ignore = "native DX12/Vulkan qualification with actual GPU readback"]
+    fn portable_poles_dx12_vulkan_against_f64() {
+        let backends = [wgpu::Backend::Vulkan, wgpu::Backend::Dx12].map(|api| {
+            let backend = WgpuBackend::new_portable_parity(api).expect("native GPU required");
+            let info = backend.device.adapter_info();
+            assert_eq!(api, info.backend);
+            assert_eq!(info.device_type, wgpu::DeviceType::DiscreteGpu);
+            println!("pole adapter: {info:?}");
+            backend
+        });
+        let ids = backends.each_ref().map(|b| {
+            let info = b.device.adapter_info();
+            (info.vendor, info.device, info.device_pci_bus_id)
+        });
+        assert_eq!(ids[0], ids[1]);
+        const PSF_LENGTH: usize = 2049;
+        let apertures = [3.0, 6.0].map(|pitch| round_aperture_power(PSF_LENGTH, pitch));
+        let mut failures = Vec::new();
+        for sigma in [3.0f32, 12.0, 24.0, 48.0, 130.0, 260.0] {
+            let mut max = [0.0f64; 2];
+            let mut sum = [0.0; 2];
+            let mut cross_max = 0.0f32;
+            let mut cross_sq = 0.0;
+            let mut count = 0;
+            for (w, h) in [(1, 1), (1, 2049), (2049, 1), (97, 59), (513, 35), (45, 537)] {
+                for pattern in 0..4 {
+                    let input: Vec<f32> = (0..w * h * 3)
+                        .map(|i| {
+                            let x = i / 3 % w;
+                            let y = i / 3 / w;
+                            let base = [-0.25, 1.8, 5.0][i % 3];
+                            match pattern {
+                                0 => base,
+                                1 => base + if x >= w / 2 && y >= h / 2 { 0.16 } else { 0.0 },
+                                2 => {
+                                    base + if (x == 0 && y == 0) || (x == w - 1 && y == h - 1) {
+                                        0.5
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                _ => {
+                                    base + ((i as u32).wrapping_mul(2246822519) % 997) as f32
+                                        * 0.0002
+                                }
+                            }
+                        })
+                        .collect();
+                    for axes in [&[1][..], &[0][..], &[1, 0][..], &[0, 1][..]] {
+                        let expected = axes.iter().fold(input.clone(), |samples, &axis| {
+                            reference(&samples, w, h, f64::from(sigma), 5, axis)
+                        });
+                        let actual = backends.each_ref().map(|b| {
+                            render(b, &input, w as u32, h as u32, [sigma, 0.0, sigma], axes)
+                        });
+                        for (i, ((vk, dx), expected)) in
+                            actual[0].iter().zip(&actual[1]).zip(expected).enumerate()
+                        {
+                            for (api, value) in [vk, dx].into_iter().enumerate() {
+                                assert!(value.is_finite());
+                                if i % 3 == 1 || pattern == 0 {
+                                    assert_eq!(value.to_bits(), input[i].to_bits());
+                                }
+                                let delta = f64::from(*value) - f64::from(expected);
+                                max[api] = max[api].max(delta.abs());
+                                sum[api] += delta * delta;
+                            }
+                            let delta = vk - dx;
+                            cross_max = cross_max.max(delta.abs());
+                            cross_sq += f64::from(delta).powi(2);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            let [vk_rms, dx_rms] = sum.map(|sq| (sq / count as f64).sqrt());
+            let cross_rms = (cross_sq / count as f64).sqrt();
+            let mut impulse = vec![0.0; PSF_LENGTH * 3];
+            impulse[(PSF_LENGTH / 2) * 3] = 1.0;
+            let target = reference(&impulse, PSF_LENGTH, 1, f64::from(sigma), 1, 1);
+            let reference_power = axial_power(&target, PSF_LENGTH);
+            let spectrum_errors = backends.each_ref().map(|b| {
+                let samples = render(b, &impulse, PSF_LENGTH as u32, 1, [sigma, 0.0, 0.0], &[1]);
+                let power = axial_power(&samples, PSF_LENGTH);
+                apertures
+                    .each_ref()
+                    .map(|aperture| aperture_metrics(&power, &reference_power, aperture, sigma))
+            });
+            println!(
+                "sigma={sigma} samples={count} Vulkan max={:.9e} rmse={vk_rms:.9e} DX12 max={:.9e} rmse={dx_rms:.9e} cross_max={cross_max:.9e} cross_rmse={cross_rms:.9e} pitches_3_6um_spectrum_L2/aperture_RMS/worst_band={spectrum_errors:?}",
+                max[0], max[1]
+            );
+            if max.into_iter().any(|m| m > 2e-6)
+                || vk_rms > 2e-7
+                || dx_rms > 2e-7
+                || spectrum_errors
+                    .into_iter()
+                    .flatten()
+                    .any(|[p, a, band]| p > 0.05 || a > 0.02 || band > 0.10)
+            {
+                failures.push(sigma);
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "unqualified sigma values: {failures:?}"
+        );
     }
 
     /// Full 1,215-case precision check should run explicitly on Vulkan hardware.
