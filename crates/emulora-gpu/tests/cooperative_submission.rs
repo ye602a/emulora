@@ -72,6 +72,7 @@ fn params(image: &ImageBuf) -> FilmChainParams<'_> {
         enlarger_diffusion: None,
         print_exposure_scale: 1.,
         output_cctf_encoding: false,
+        output_unclamped_linear: false,
     }
 }
 

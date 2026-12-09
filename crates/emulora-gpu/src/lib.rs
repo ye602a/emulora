@@ -345,6 +345,8 @@ pub struct FilmChainParams<'a> {
     /// Whether the final output should be sRGB-encoded after clamping. Mirrors
     /// `RuntimeParams::io.output_cctf_encoding`.
     pub output_cctf_encoding: bool,
+    /// Bypass the scan and post-scan clamps for linear output.
+    pub output_unclamped_linear: bool,
 }
 
 /// Uniform shared by the exposure, print, and direct-film scan shader variants.

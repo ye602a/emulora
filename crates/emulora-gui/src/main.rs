@@ -579,7 +579,7 @@ impl App {
     /// `self.zoom = 1.0` means fit-to-panel; values >1 zoom in.
     fn draw_preview_with_zoom(&mut self, ui: &mut egui::Ui, tex: &egui::TextureHandle) {
         let avail = ui.available_size();
-        let img_size = tex.size_vec2();
+        let img_size = tex.resolution_vec2();
         let fit_scale = (avail.x / img_size.x).min(avail.y / img_size.y).min(1.0);
         let scale = fit_scale * self.zoom;
         let drawn_size = img_size * scale;

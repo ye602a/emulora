@@ -1,5 +1,6 @@
 // Final resident-chain post-scan pass:
 // Clamp linear RGB to [0, 1] and apply the requested output transfer in place.
+// Unclamped linear output bypasses this dispatch entirely.
 
 struct Params {
     n_pixels: u32,

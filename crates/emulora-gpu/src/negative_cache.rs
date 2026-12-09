@@ -127,6 +127,7 @@ impl NegativeKey {
             enlarger_diffusion: _,
             print_exposure_scale: _,
             output_cctf_encoding: _,
+            output_unclamped_linear: _,
         } = p;
 
         k.u64(1); // Internal schema; entries never survive a backend/process.
@@ -691,6 +692,7 @@ mod tests {
             enlarger_diffusion: None,
             print_exposure_scale: 1.,
             output_cctf_encoding: true,
+            output_unclamped_linear: false,
         }
     }
 
@@ -889,6 +891,7 @@ mod tests {
         unchanged!(p, p.enlarger_diffusion = p.diffusion.clone());
         unchanged!(p, p.print_exposure_scale = 2.);
         unchanged!(p, p.output_cctf_encoding = false);
+        unchanged!(p, p.output_unclamped_linear = true);
     }
 
     #[test]

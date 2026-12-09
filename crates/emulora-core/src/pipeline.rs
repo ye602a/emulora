@@ -1902,6 +1902,7 @@ impl Pipeline {
             enlarger_diffusion,
             print_exposure_scale,
             output_cctf_encoding: self.params.io.output_cctf_encoding,
+            output_unclamped_linear: self.params.io.unclamped_linear(),
         };
         Some(consume(&params))
     }
@@ -1911,6 +1912,9 @@ impl Pipeline {
     fn apply_post_scan(&self, mut rgb: ImageBuf) -> ImageBuf {
         use emulora_math::precision::from_f64;
         use rayon::prelude::*;
+        if self.params.io.unclamped_linear() {
+            return rgb;
+        }
         let zero = from_f64(0.0);
         let one = from_f64(1.0);
         let space = stages::scanning::output_space(&self.params.io.output_color_space);

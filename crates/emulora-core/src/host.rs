@@ -40,6 +40,7 @@ impl Default for GpuBudgets {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuConfig {
     pub budgets: GpuBudgets,
+    /// Controls RGB16 tile selection and the core size of both tiled formats.
     pub tiled_rgb16: TiledExportConfig,
     pub retain_work_images: bool,
     pub retain_negative: bool,
@@ -63,6 +64,7 @@ pub enum BackendId {
 pub enum Route {
     WholeFrame,
     TiledRgb16,
+    TiledF32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +122,8 @@ pub enum FrameSource<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum Sink {
     Float,
+    /// Full-canvas GPU tiles read back as a contiguous float image.
+    TiledExportF32,
     Rgb16 {
         region: Option<DisplayRegion>,
     },
@@ -249,7 +253,7 @@ impl RenderSession {
         }
         let (route, output_size) = match sink {
             Sink::Float => (Route::WholeFrame, canvas),
-            Sink::Rgb16 { region } | Sink::Gpu { region } => {
+            Sink::TiledExportF32 | Sink::Rgb16 { .. } | Sink::Gpu { .. } => {
                 let FrameSource::Single(_) = source else {
                     return Err(RenderError::UnsupportedRoute);
                 };
@@ -257,18 +261,24 @@ impl RenderSession {
                     .backend
                     .wgpu_backend()
                     .ok_or(RenderError::UnsupportedRoute)?;
+                let region = match sink {
+                    Sink::Rgb16 { region } | Sink::Gpu { region } => region,
+                    _ => None,
+                };
                 if let Some(region) = region {
                     region.validate(canvas[0], canvas[1])?;
                 }
                 if !film.resident_color_route()?.1 {
                     return Err(RenderError::UnsupportedRoute);
                 }
-                let tiled = matches!(sink, Sink::Rgb16 { .. })
-                    && gpu.plans_tiled_rgb16(canvas, film.has_highlight_boost(), region);
-                let route = if tiled {
-                    Route::TiledRgb16
-                } else {
-                    Route::WholeFrame
+                let route = match sink {
+                    Sink::TiledExportF32 => Route::TiledF32,
+                    Sink::Rgb16 { .. }
+                        if gpu.plans_tiled_rgb16(canvas, film.has_highlight_boost(), region) =>
+                    {
+                        Route::TiledRgb16
+                    }
+                    _ => Route::WholeFrame,
                 };
                 (route, region.map_or(canvas, |r| [r.width, r.height]))
             }
@@ -327,6 +337,24 @@ impl FramePlan<'_> {
                 };
                 let counted = (resident || !backend.is_gpu()).then_some(0);
                 let report = receipt(self.summary, resident, false, counted, counted);
+                Ok((FrameOutput::Float(image), report))
+            }
+            Sink::TiledExportF32 => {
+                let gpu = backend.wgpu_backend().expect("GPU checked by plan");
+                let input = self.resident_input();
+                let (image, stats) = self
+                    .film
+                    .try_with_resident_color_params(&input, |params, space| {
+                        gpu.render_tiled_f32(params, space, self.options)
+                    })?
+                    .ok_or(RenderError::UnsupportedRoute)??;
+                let report = receipt(
+                    self.summary,
+                    true,
+                    stats.wide_iir_carry,
+                    Some(stats.internal_cpu_readback_bytes),
+                    Some(stats.internal_cpu_density_readback_bytes),
+                );
                 Ok((FrameOutput::Float(image), report))
             }
             Sink::Rgb16 { region } => {

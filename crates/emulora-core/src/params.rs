@@ -666,6 +666,10 @@ pub struct IoParams {
     pub output_color_space: String,
     #[serde(default = "default_true")]
     pub output_cctf_encoding: bool,
+    /// Preserve signed and over-white linear samples when encoding is disabled.
+    /// Set output gamut compression to `off` to defer it to the host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_unclamped_linear: bool,
     /// Legacy recipe field. Cropping is supplied separately by the host.
     #[serde(default)]
     pub crop: bool,
@@ -692,6 +696,7 @@ impl Default for IoParams {
             input_cctf_decoding: false,
             output_color_space: "sRGB".into(),
             output_cctf_encoding: true,
+            output_unclamped_linear: false,
             crop: false,
             crop_center: [0.5, 0.5],
             crop_size: [0.1, 0.1],
@@ -700,6 +705,12 @@ impl Default for IoParams {
             output_gamut_compress: OutputGamutCompressParams::default(),
             input_gamut_compress: InputGamutCompressParams::default(),
         }
+    }
+}
+
+impl IoParams {
+    pub(crate) fn unclamped_linear(&self) -> bool {
+        self.output_unclamped_linear && !self.output_cctf_encoding
     }
 }
 

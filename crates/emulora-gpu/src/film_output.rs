@@ -1,6 +1,6 @@
 //! Consumers of the completed physical-chain image. The physical passes live
 //! in one implementation; these methods only choose the final transfer route.
-use super::tiled::TileWorkspace;
+use super::tiled::{Rect, TileWorkspace};
 use super::*;
 use crate::OutputRequestError;
 use emulora_math::colorspace::RgbColorSpace;
@@ -123,6 +123,70 @@ impl WgpuBackend {
         Ok(self.read_film_input(FilmInput::Single(p), space, options, region)?)
     }
 
+    /// Develop the full canvas in GPU tiles and read back only their FP32 cores.
+    /// The returned host image is contiguous; no full-frame output is staged
+    /// on the GPU. Grain, optical effects and the film border share one canvas.
+    pub fn render_tiled_f32(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+    ) -> Result<(ImageBuf, TiledExecution), OutputRequestError> {
+        OutputRequestError::check_color_output(space, p.output_cctf_encoding)?;
+        let [width, height] = tiled::canvas(p);
+        let (data, execution) =
+            self.render_tiles(p, space, options, |tile, options, core, data| {
+                let input = FilmInput::Tiled(p, tile);
+                self.with_film_output_impl(
+                    input,
+                    space,
+                    options,
+                    None,
+                    |_, encoder, output| {
+                        let relative = core.relative_to(tile.eval);
+                        let source = Rect {
+                            origin: [relative.crop[0], relative.crop[1]],
+                            size: core.size,
+                        };
+                        let buffer = tile.workspace.buffer(
+                            &self.device,
+                            "film_f32_tile_readback",
+                            core.samples() as u64 * 4,
+                            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        );
+                        for (row, src) in source.rows(output.width).enumerate() {
+                            let bytes = src.len() as u64 * 4;
+                            encoder.copy_buffer_to_buffer(
+                                output.buffer,
+                                src.start as u64 * 4,
+                                &buffer,
+                                row as u64 * bytes,
+                                bytes,
+                            );
+                        }
+                        Ok(Self::map_output_on_submit(encoder, buffer))
+                    },
+                    |readback| {
+                        self.read_completed_output(&readback, |bytes| {
+                            let samples: &[f32] = bytemuck::cast_slice(bytes);
+                            #[cfg(not(feature = "precision-f64"))]
+                            core.write(data, width, samples);
+                            #[cfg(feature = "precision-f64")]
+                            for (row, samples) in core
+                                .rows(width)
+                                .zip(samples.chunks_exact(core.size[0] as usize * 3))
+                            {
+                                for (dst, &src) in data[row].iter_mut().zip(samples) {
+                                    *dst = f64::from(src);
+                                }
+                            }
+                        })
+                    },
+                )
+            })?;
+        Ok((ImageBuf::from_data(width, height, data), execution))
+    }
+
     /// Prepare each layer on this device and read back the one finished frame.
     /// Layer matrices must use the same spectral basis as `params.front`.
     pub fn run_multiple_exposures(
@@ -225,7 +289,40 @@ impl WgpuBackend {
         region: Option<DisplayRegion>,
     ) -> Result<(Rgb16Image, Rgb16Execution), OutputError> {
         if self.plans_tiled_rgb16(tiled::canvas(p), p.highlight_boost.is_some(), region) {
-            return self.tiled_rgb16(p, space, options);
+            let [width, height] = tiled::canvas(p);
+            let (data, execution) =
+                self.render_tiles(p, space, options, |tile, options, core, data| {
+                    let block = self.read_rgb16_input(
+                        FilmInput::Tiled(p, tile),
+                        space,
+                        options,
+                        Some(core.relative_to(tile.eval)),
+                    )?;
+                    core.write(data, width, &block.data);
+                    Ok(())
+                })?;
+            tracing::debug!(
+                target: "emulora_gpu::tiled_export::readback",
+                internal_cpu_density_readback_bytes = execution.internal_cpu_density_readback_bytes,
+                internal_cpu_readback_bytes = execution.internal_cpu_readback_bytes,
+                wide_iir_carry = execution.wide_iir_carry,
+                core_side = execution.core_side,
+                output_rgb16_bytes = data.len() as u64 * 2,
+            );
+            return Ok((
+                Rgb16Image {
+                    width,
+                    height,
+                    data,
+                },
+                Rgb16Execution {
+                    tiled: true,
+                    wide_iir_carry: execution.wide_iir_carry,
+                    internal_cpu_readback_bytes: execution.internal_cpu_readback_bytes,
+                    internal_cpu_density_readback_bytes: execution
+                        .internal_cpu_density_readback_bytes,
+                },
+            ));
         }
         let workspace = TileWorkspace::default();
         let halo = if self.shared_halation_stride(p).is_some() {
@@ -472,6 +569,13 @@ impl WgpuBackend {
             encoder.copy_buffer_to_buffer(source, 0, &target, 0, source.size());
             target
         };
+        Self::map_output_on_submit(encoder, buffer)
+    }
+
+    fn map_output_on_submit(
+        encoder: &mut wgpu::CommandEncoder,
+        buffer: wgpu::Buffer,
+    ) -> OutputReadback {
         let (tx, mapping) = std::sync::mpsc::channel();
         // Starting the map while encoding would make the buffer unavailable
         // to this command. wgpu defers it until immediately after submission,
@@ -510,20 +614,22 @@ impl WgpuBackend {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::Buffer,
-        width: u32,
-        height: u32,
+        size: [u32; 2],
         region: DisplayRegion,
         workspace: Option<&TileWorkspace>,
+        unclamped_linear: bool,
     ) -> Result<wgpu::Buffer, OutputError> {
         let bytes = output_channel_count(region.width, region.height)? as u64 * 4;
         let groups = [region.width.div_ceil(16), region.height.div_ceil(16)];
         self.check_output_limits(bytes, groups)?;
         let target = self.output_storage_in_workspace("film_display_region", bytes, workspace);
+        let mut params = region.uniform(size[0], size[1]);
+        params[2] = u32::from(unclamped_linear);
         let uniform = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("film_display_region_params"),
-                contents: bytemuck::cast_slice(&region.uniform(width, height)),
+                contents: bytemuck::cast_slice(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         self.encode_output_kernel(

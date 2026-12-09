@@ -1,7 +1,7 @@
 // Display extraction only: input already contains the full physical result.
 // Shrinking mirrors the RGB16 area blocks used by image::thumbnail. At 100%
 // copy the original f32 exactly; CPU quantization then retains exact codes.
-struct Region { source:vec4<u32>, crop:vec4<u32>, output:vec4<u32> }
+struct Region { source:vec4<u32>, crop:vec4<u32>, output:vec4<u32> } // source.z: unclamped linear
 @group(0) @binding(0) var<storage,read> input:array<f32>;
 @group(0) @binding(1) var<storage,read_write> result:array<f32>;
 @group(0) @binding(2) var<uniform> region:Region;
@@ -23,16 +23,25 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>) {
         let last=min(vec2<u32>(ceil(start+ratio)),region.crop.zw);
         var total=vec3<f32>(0);
         for(var y=first.y;y<last.y;y++) {
-            var row=vec3<u32>(0);
-            for(var x=first.x;x<last.x;x++) {
-                // Keep the existing f32 thumbnail area reduction. The packed
-                // RGB16 output kernel uses exact half-code rounding separately.
-                row+=vec3<u32>(floor(clamp(pixel(vec2<u32>(x,y)),vec3<f32>(0),vec3<f32>(1))*65535.0+0.5));
+            if region.source.z!=0u {
+                for(var x=first.x;x<last.x;x++) {
+                    total+=pixel(vec2<u32>(x,y));
+                }
+            } else {
+                var row=vec3<u32>(0);
+                for(var x=first.x;x<last.x;x++) {
+                    // Match the legacy RGB16 thumbnail area reduction.
+                    row+=vec3<u32>(floor(clamp(pixel(vec2<u32>(x,y)),vec3<f32>(0),vec3<f32>(1))*65535.0+0.5));
+                }
+                total+=vec3<f32>(row);
             }
-            total+=vec3<f32>(row);
         }
         let count=f32((last.x-first.x)*(last.y-first.y));
-        color=floor(total/count+0.5)/65535.0;
+        if region.source.z!=0u {
+            color=total/count;
+        } else {
+            color=floor(total/count+0.5)/65535.0;
+        }
     }
     let i=(id.y*region.output.x+id.x)*3u;
     result[i]=color.r;result[i+1u]=color.g;result[i+2u]=color.b;

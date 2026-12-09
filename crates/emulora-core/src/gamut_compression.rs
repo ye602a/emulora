@@ -12,8 +12,8 @@
 //!
 //! Perceptual modes: `oklch`, `oklrab`, upstream's default `cam16ucs`
 //! (full CIECAM16), and `aces_rgc` (per-channel). `jzazbz` remains a follow-up.
-//! Gated behind
-//! `io.output_gamut_compress` (default off → no change).
+//! The develop pipeline uses `io.output_gamut_compress`. Hosts can disable
+//! that pass and use [Cam16UcsExport] after their own linear postprocessing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -144,10 +144,9 @@ enum Space {
 }
 
 impl Space {
-    /// Linear output RGB → perceptual reconstruction coordinates.
+    /// D65-relative XYZ → perceptual reconstruction coordinates.
     #[inline]
-    fn rgb_to_perceptual(self, rgb: [f64; 3], rgb_to_xyz: &[[f64; 3]; 3]) -> [f64; 3] {
-        let xyz = mat_vec(rgb_to_xyz, rgb);
+    fn xyz_to_perceptual(self, xyz: [f64; 3]) -> [f64; 3] {
         match self {
             // oklrab shares OkLab coords; only the C_max lookup index differs.
             Space::Oklch | Space::Oklrab => xyz_to_oklab(xyz),
@@ -395,7 +394,12 @@ impl OutputGamutCompress {
             Kind::AcesRgc => return self.compress_aces_rgc(rgb),
             Kind::Perceptual(s) => s,
         };
-        let lab = space.rgb_to_perceptual(rgb, &self.rgb_to_xyz);
+        self.compress_xyz(space, mat_vec(&self.rgb_to_xyz, rgb))
+    }
+
+    #[inline]
+    fn compress_xyz(&self, space: Space, xyz: [f64; 3]) -> [f64; 3] {
+        let lab = space.xyz_to_perceptual(xyz);
         // One-sided lightness compression first (so C_max is looked up at the
         // corrected L), normalized by the perceptual white.
         let mut l = lab[0];
@@ -430,6 +434,74 @@ impl OutputGamutCompress {
             out[c] = ach * (1.0 - dc);
         }
         out
+    }
+}
+
+/// Reusable export transform from linear source RGB to bounded linear target
+/// RGB. Accepts extended samples in sRGB, AP0 (ACES2065-1), or other supported
+/// primaries, adapting the source white to D65 in XYZ before CAM16-UCS.
+///
+/// Uses the same viewing conditions, target-gamut table, chroma knee and
+/// lightness roll-off as Emulora's default in-develop CAM16-UCS. Apply it after
+/// linear edits and before the target transfer function or quantization.
+#[derive(Clone)]
+pub struct Cam16UcsExport {
+    source_to_xyz: [[f64; 3]; 3],
+    gamut: OutputGamutCompress,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Cam16UcsExportError {
+    #[error("ACES2065-1 is a working space, not a supported CAM16-UCS export gamut")]
+    UnsupportedTarget,
+    #[error("the export buffer must contain interleaved RGB triplets")]
+    InvalidRgbLength,
+    #[error("the linear export buffer contains a non-finite sample")]
+    NonFiniteSample,
+}
+
+impl Cam16UcsExport {
+    /// Prepare the transform and reuse the cached gamut table for the target.
+    /// sRGB, Display P3 and Adobe RGB are supported display targets.
+    pub fn new(source: RgbColorSpace, target: RgbColorSpace) -> Result<Self, Cam16UcsExportError> {
+        if target == RgbColorSpace::Aces2065 {
+            return Err(Cam16UcsExportError::UnsupportedTarget);
+        }
+        Ok(Self {
+            source_to_xyz: source.d65_matrices().0,
+            gamut: OutputGamutCompress::build(&OutputGamutCompressParams::default(), target.name()),
+        })
+    }
+
+    /// Convert interleaved f32 RGB in place. Input errors leave the slice intact.
+    ///
+    /// For finite colors outside the mathematical domain of CAM16 (for example
+    /// a negative neutral from sharpening), map the corresponding neutral
+    /// luminance, with nonpositive luminance treated as black. The final clamp
+    /// bounds residual overshoot from the sampled gamut table and reconstruction.
+    pub fn compress_in_place(&self, rgb: &mut [f32]) -> Result<(), Cam16UcsExportError> {
+        use rayon::prelude::*;
+        if !rgb.len().is_multiple_of(3) {
+            return Err(Cam16UcsExportError::InvalidRgbLength);
+        }
+        if rgb.par_iter().any(|v| !v.is_finite()) {
+            return Err(Cam16UcsExportError::NonFiniteSample);
+        }
+        rgb.par_chunks_exact_mut(3).for_each(|pixel| {
+            let xyz = mat_vec(
+                &self.source_to_xyz,
+                [pixel[0] as f64, pixel[1] as f64, pixel[2] as f64],
+            );
+            let mut mapped = self.gamut.compress_xyz(Space::Cam16ucs, xyz);
+            if mapped.iter().any(|v| !v.is_finite()) {
+                let y = xyz[1].max(0.0);
+                mapped = self
+                    .gamut
+                    .compress_xyz(Space::Cam16ucs, SRGB_WHITE_XYZ.map(|v| v * y));
+            }
+            pixel.copy_from_slice(&mapped.map(|v| v.clamp(0.0, 1.0) as f32));
+        });
+        Ok(())
     }
 }
 

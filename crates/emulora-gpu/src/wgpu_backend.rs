@@ -32,9 +32,9 @@ mod tiled_shaders;
 pub use film_output::Rgb16Execution;
 pub use layered_grain::DEFAULT_DENSITY_WORKSPACE_BUDGET;
 #[cfg(feature = "wgpu-backend")]
-pub use tiled::TiledExportConfig;
-#[cfg(feature = "wgpu-backend")]
 use tiled::{Tile, TileStage};
+#[cfg(feature = "wgpu-backend")]
+pub use tiled::{TiledExecution, TiledExportConfig};
 
 #[cfg(feature = "wgpu-backend")]
 use std::borrow::Cow;
@@ -1188,6 +1188,7 @@ impl WgpuBackend {
             first_layer.filter(|layer| layer.exposure.weight == 1.0 && first_two.next().is_none());
         let combined = first_layer.is_some() && single_layer.is_none();
         let dark = layers.is_some() && first_layer.is_none();
+        let unclamped_linear = p.output_unclamped_linear && !p.output_cctf_encoding;
         let transfer = if p.output_cctf_encoding {
             space.transfer()
         } else {
@@ -1553,7 +1554,7 @@ impl WgpuBackend {
         // B&W/slide luminance remap (m, q); z=1 enables it in the shader.
         // w=1 skips the shader's [0,1] clamp — required when the gamut
         // compression pass follows (it needs the out-of-gamut values).
-        let skip_clamp = if p.gamut.is_some() || p.negative_hue.is_some() {
+        let skip_clamp = if unclamped_linear || p.gamut.is_some() || p.negative_hue.is_some() {
             1.0
         } else {
             0.0
@@ -2357,10 +2358,10 @@ impl WgpuBackend {
                         self.encode_display_region_in_workspace(
                             &mut encoder,
                             &buf_a,
-                            width,
-                            height,
+                            [width, height],
                             r,
                             tile.map(|t| t.workspace),
+                            false,
                         )
                     })
                     .transpose()?;
@@ -2516,8 +2517,6 @@ impl WgpuBackend {
             .enlarger_diffusion
             .as_ref()
             .map(|_| build_linear_to_log_state(&self.device, n_pixels, &buf_b, self));
-        let post_scan_state = build_post_scan_state(&self.device, n_pixels, transfer, &buf_b, self);
-
         // 4 + 5. Printing: print_spectral (buf_a → buf_b) then the print
         //     density curve (buf_b → buf_a). Skipped for scan_film — the
         //     scan pass consumes the film density already in buf_a.
@@ -2598,10 +2597,13 @@ impl WgpuBackend {
                 img_bytes as u64,
             );
         }
-        // 6e. Final clamp + optional sRGB encode. This mirrors
+        // 6e. Final clamp + optional transfer. This mirrors
         // Pipeline::apply_post_scan so the resident WGSL path can return
         // display-ready pixels without a CPU full-frame post pass.
-        post_scan_state.encode_passes(&mut encoder, n_pixels);
+        if !unclamped_linear {
+            build_post_scan_state(&self.device, n_pixels, transfer, &buf_b, self)
+                .encode_passes(&mut encoder, n_pixels);
+        }
 
         // Region extraction is strictly downstream of the complete physical
         // result. Consumers record copies/compute on this same encoder.
@@ -2610,10 +2612,10 @@ impl WgpuBackend {
                 self.encode_display_region_in_workspace(
                     &mut encoder,
                     &buf_b,
-                    width,
-                    height,
+                    [width, height],
                     region,
                     tile.map(|t| t.workspace),
+                    unclamped_linear,
                 )
             })
             .transpose()?;

@@ -1,4 +1,4 @@
-//! Full-resolution tiled RGB16 export on the host's existing GPU.
+//! Full-resolution tiled export on the host's existing GPU.
 use super::shared_halation::SharedHalationField;
 use super::*;
 use crate::{DiffusionGpuPlan, FilmChainParams};
@@ -8,10 +8,23 @@ use tiled_pages::GpuPages;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TiledExportConfig {
-    /// Full-frame RGB32F plane sizes above this value use tiled export.
+    /// The automatic RGB16 route tiles above this full-frame RGB32F size.
+    /// Explicit FP32 tiled export always tiles.
     pub soft_plane_limit_bytes: u64,
     /// Upper bound on each side of the tile's output core, before adding halo.
     pub max_core_side: u32,
+}
+
+/// Observations from one successful full-canvas tiled export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TiledExecution {
+    pub core_side: u32,
+    pub output_tiles: u64,
+    /// Largest final FP32 readback buffer, excluding internal transfers.
+    pub peak_output_readback_bytes: u64,
+    pub wide_iir_carry: bool,
+    pub internal_cpu_readback_bytes: u64,
+    pub internal_cpu_density_readback_bytes: u64,
 }
 
 impl Default for TiledExportConfig {
@@ -418,8 +431,7 @@ pub(super) fn tiles(canvas: [u32; 2], side: u32) -> impl Iterator<Item = Rect> {
 }
 
 impl WgpuBackend {
-    /// Configure the automatic, full-resolution RGB16 selector for future calls
-    /// on this backend. Existing work-image and negative caches remain resident.
+    /// Configure full-resolution export tiling for future calls on this backend.
     pub fn configure_tiled_export(&mut self, config: TiledExportConfig) {
         self.tiled_export = config;
     }
@@ -592,10 +604,10 @@ impl WgpuBackend {
             let crop = self.encode_display_region_in_workspace(
                 &mut encoder,
                 &blur.small_acc,
-                eval.size[0],
-                eval.size[1],
+                eval.size,
                 core.relative_to(eval),
                 Some(&workspace),
+                false,
             )?;
             let block = self.read_tile_buffer(encoder, &crop, &workspace, options)?;
             core.write(&mut values, small[0], &block);
@@ -665,12 +677,18 @@ impl WgpuBackend {
         Ok((peak, camera_field))
     }
 
-    pub(super) fn tiled_rgb16(
+    pub(super) fn render_tiles<T: Copy + Default>(
         &self,
         p: &FilmChainParams<'_>,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
-    ) -> Result<(Rgb16Image, Rgb16Execution), OutputError> {
+        mut read_core: impl FnMut(
+            &Tile<'_>,
+            FilmRenderOptions<'_>,
+            Rect,
+            &mut [T],
+        ) -> Result<(), OutputError>,
+    ) -> Result<(Vec<T>, TiledExecution), OutputError> {
         options.check_cancelled()?;
         crate::output::validate_rgb_image(p.image)?;
         let size = canvas(p);
@@ -684,7 +702,7 @@ impl WgpuBackend {
         if wide_grain.is_some_and(|grain| !self.grain_iir_available(grain)) {
             return Err(OutputError::UnsupportedGrainIir);
         }
-        tracing::debug!(canvas = ?size, negative_cache = "bypassed_tiled", "tiled RGB16 export");
+        tracing::debug!(canvas = ?size, negative_cache = "bypassed_tiled", "tiled export");
         let workspace = TileWorkspace::default();
         let (peak, camera_field) = self.prepare_tiled_front(p, space, options, &workspace)?;
         let halation_field =
@@ -776,7 +794,9 @@ impl WgpuBackend {
                 .as_ref()
                 .map_or(0, SharedHalationField::grid_pixels),
         )?;
-        let mut data = vec![0; channels];
+        let mut data = vec![T::default(); channels];
+        let mut output_tiles = 0;
+        let mut peak_output_readback_bytes = 0;
         for core in tiles(size, side) {
             options.check_cancelled()?;
             let eval = core.expand(size, deps.halo);
@@ -794,32 +814,18 @@ impl WgpuBackend {
                 enlarger_field: enlarger_field.as_ref(),
                 workspace: &workspace,
             };
-            let block = self.read_rgb16_input(
-                FilmInput::Tiled(p, &tile),
-                space,
-                options,
-                Some(core.relative_to(eval)),
-            )?;
-            core.write(&mut data, size[0], &block.data);
-            tracing::debug!(target: "emulora_gpu::tiled_export::output_core", origin = ?core.origin, size = ?core.size, "RGB16 output core completed");
+            read_core(&tile, options, core, &mut data)?;
+            output_tiles += 1;
+            peak_output_readback_bytes = peak_output_readback_bytes.max(core.samples() as u64 * 4);
+            tracing::debug!(target: "emulora_gpu::tiled_export::output_core", origin = ?core.origin, size = ?core.size, "output core completed");
         }
         options.check_cancelled()?;
-        tracing::debug!(
-            target: "emulora_gpu::tiled_export::readback",
-            internal_cpu_density_readback_bytes = workspace.density_readback_bytes.get(),
-            internal_cpu_readback_bytes = workspace.internal_readback_bytes.get(),
-            wide_iir_carry = density.is_some(),
-            core_side = side,
-            output_rgb16_bytes = channels as u64 * 2,
-        );
         Ok((
-            Rgb16Image {
-                width: size[0],
-                height: size[1],
-                data,
-            },
-            Rgb16Execution {
-                tiled: true,
+            data,
+            TiledExecution {
+                core_side: side,
+                output_tiles,
+                peak_output_readback_bytes,
                 wide_iir_carry: density.is_some(),
                 internal_cpu_readback_bytes: workspace.internal_readback_bytes.get(),
                 internal_cpu_density_readback_bytes: workspace.density_readback_bytes.get(),

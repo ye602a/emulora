@@ -452,6 +452,10 @@ pub(crate) fn scan_with_negative(
         rgb = emulora_model::diffusion::apply_unsharp_mask(&rgb, usm_sigma, usm_amount, backend);
     }
 
+    if params.io.unclamped_linear() {
+        return rgb;
+    }
+
     // CCTF encoding + clip.
     //
     // Python's `_apply_cctf_encoding_and_clip` calls

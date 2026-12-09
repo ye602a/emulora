@@ -19,8 +19,8 @@ struct Params {
     // Mirrors ColorReference::xyz_scale — clip(m*Y+q, 0, 1)/(Y+1e-10) on the
     // pre-matrix scan XYZ. Identity (skipped) when z==0.
     // w=skip_clamp (0/1): when 1 the output is NOT clamped to [0,1] —
-    // required when output gamut compression follows (it needs the
-    // out-of-gamut values; the CPU scan path never clamps here either).
+    // required for unclamped linear output and for downstream color operations
+    // that need the out-of-gamut values.
     bw: vec4<f32>,
 }
 
