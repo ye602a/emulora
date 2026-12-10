@@ -38,13 +38,16 @@ impl WgpuBackend {
         highlight_boost: bool,
         region: Option<DisplayRegion>,
     ) -> bool {
-        region.is_none()
-            && tiled::should_tile(
-                canvas,
-                highlight_boost,
-                &self.device.limits(),
-                self.tiled_export,
-            )
+        region.is_none() && self.plans_tiled_canvas(canvas, highlight_boost)
+    }
+
+    pub fn plans_tiled_canvas(&self, canvas: [u32; 2], highlight_boost: bool) -> bool {
+        tiled::should_tile(
+            canvas,
+            highlight_boost,
+            &self.device.limits(),
+            self.tiled_export,
+        )
     }
 
     pub fn run_film_chain_rgb16_reported(
@@ -70,7 +73,6 @@ impl WgpuBackend {
             origin: [0, 0],
             size: tiled::canvas(p),
         };
-        let samples = tiled::read_source(p, eval);
         self.read_tile_f32(
             p,
             space,
@@ -81,7 +83,7 @@ impl WgpuBackend {
             &Tile {
                 eval,
                 stage: TileStage::Density,
-                pixels: tiled::TilePixels::Source(&samples),
+                pixels: tiled::TilePixels::Source,
                 peak: None,
                 camera_field: None,
                 halation_field: None,
@@ -132,10 +134,37 @@ impl WgpuBackend {
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
     ) -> Result<(ImageBuf, TiledExecution), OutputRequestError> {
+        self.render_tiled_f32_crop(p, space, options, None)
+    }
+
+    /// Read back just the native-resolution pixels of a tiled crop.
+    pub fn render_tiled_f32_crop(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        crop: Option<[u32; 4]>,
+    ) -> Result<(ImageBuf, TiledExecution), OutputRequestError> {
         OutputRequestError::check_color_output(space, p.output_cctf_encoding)?;
-        let [width, height] = tiled::canvas(p);
-        let (data, execution) =
-            self.render_tiles(p, space, options, |tile, options, core, data| {
+        let [canvas_width, canvas_height] = tiled::canvas(p);
+        let [x, y, width, height] = crop.unwrap_or([0, 0, canvas_width, canvas_height]);
+        let region = crop.map(|crop| DisplayRegion {
+            crop,
+            width,
+            height,
+        });
+        if let Some(region) = region {
+            region.validate(canvas_width, canvas_height)?;
+        }
+        let mut data = vec![0.; output_channel_count(width, height)? as usize];
+        let mut peak_readback = 0;
+        let mut execution =
+            self.visit_output_tiles(p, space, options, region, |tile, options, core| {
+                let destination = Rect {
+                    origin: [core.origin[0] - x, core.origin[1] - y],
+                    size: core.size,
+                };
+                peak_readback = peak_readback.max(core.samples() as u64 * 4);
                 let input = FilmInput::Tiled(p, tile);
                 self.with_film_output_impl(
                     input,
@@ -170,9 +199,9 @@ impl WgpuBackend {
                         self.read_completed_output(&readback, |bytes| {
                             let samples: &[f32] = bytemuck::cast_slice(bytes);
                             #[cfg(not(feature = "precision-f64"))]
-                            core.write(data, width, samples);
+                            destination.write(&mut data, width, samples);
                             #[cfg(feature = "precision-f64")]
-                            for (row, samples) in core
+                            for (row, samples) in destination
                                 .rows(width)
                                 .zip(samples.chunks_exact(core.size[0] as usize * 3))
                             {
@@ -184,6 +213,7 @@ impl WgpuBackend {
                     },
                 )
             })?;
+        execution.peak_output_readback_bytes = peak_readback;
         Ok((ImageBuf::from_data(width, height, data), execution))
     }
 
@@ -290,15 +320,16 @@ impl WgpuBackend {
     ) -> Result<(Rgb16Image, Rgb16Execution), OutputError> {
         if self.plans_tiled_rgb16(tiled::canvas(p), p.highlight_boost.is_some(), region) {
             let [width, height] = tiled::canvas(p);
-            let (data, execution) =
-                self.render_tiles(p, space, options, |tile, options, core, data| {
+            let mut data = vec![0; output_channel_count(width, height)? as usize];
+            let execution =
+                self.visit_output_tiles(p, space, options, None, |tile, options, core| {
                     let block = self.read_rgb16_input(
                         FilmInput::Tiled(p, tile),
                         space,
                         options,
                         Some(core.relative_to(tile.eval)),
                     )?;
-                    core.write(data, width, &block.data);
+                    core.write(&mut data, width, &block.data);
                     Ok(())
                 })?;
             tracing::debug!(
@@ -328,7 +359,7 @@ impl WgpuBackend {
         let halo = if self.shared_halation_stride(p).is_some() {
             crate::output::validate_rgb_image(p.image)?;
             let (peak, camera) = self.prepare_tiled_front(p, space, options, &workspace)?;
-            self.build_shared_halation(p, space, options, peak, camera.as_ref())?
+            self.build_shared_halation(p, space, options, peak.as_ref(), camera.as_ref())?
         } else {
             None
         };
@@ -448,6 +479,51 @@ impl WgpuBackend {
         Ok(self.with_film_output_impl(FilmInput::Single(p), space, options, region, consume, Ok)?)
     }
 
+    /// Visit native-resolution GPU cores intersecting the requested crop.
+    /// A reduced display region still exposes native pixels so the consumer
+    /// can apply its own output transfer and sampling across core boundaries.
+    /// Record all uses of the borrowed buffer inside the callback.
+    pub fn with_tiled_film_output(
+        &self,
+        p: &crate::FilmChainParams<'_>,
+        space: RgbColorSpace,
+        options: FilmRenderOptions<'_>,
+        region: Option<DisplayRegion>,
+        mut consume: impl FnMut(
+            &wgpu::Device,
+            &mut wgpu::CommandEncoder,
+            FilmOutput<'_>,
+            TileCore,
+        ) -> Result<(), OutputError>,
+    ) -> Result<TiledExecution, OutputRequestError> {
+        OutputRequestError::check_color_output(space, p.output_cctf_encoding)?;
+        Ok(
+            self.visit_output_tiles(p, space, options, region, |tile, options, core| {
+                let relative = core.relative_to(tile.eval);
+                self.with_film_output_impl(
+                    FilmInput::Tiled(p, tile),
+                    space,
+                    options,
+                    None,
+                    |device, encoder, output| {
+                        consume(
+                            device,
+                            encoder,
+                            output,
+                            TileCore {
+                                canvas_origin: core.origin,
+                                local_origin: [relative.crop[0], relative.crop[1]],
+                                size: core.size,
+                            },
+                        )
+                    },
+                    Ok,
+                )
+            })?,
+        )
+    }
+
+    #[cfg(feature = "parity-lab")]
     pub(super) fn read_tile_f32(
         &self,
         p: &crate::FilmChainParams<'_>,
@@ -517,6 +593,7 @@ impl WgpuBackend {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn read_tile_buffer(
         &self,
         mut encoder: wgpu::CommandEncoder,

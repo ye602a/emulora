@@ -34,7 +34,7 @@ pub use layered_grain::DEFAULT_DENSITY_WORKSPACE_BUDGET;
 #[cfg(feature = "wgpu-backend")]
 use tiled::{Tile, TileStage};
 #[cfg(feature = "wgpu-backend")]
-pub use tiled::{TiledExecution, TiledExportConfig};
+pub use tiled::{TileCore, TiledExecution, TiledExportConfig};
 
 #[cfg(feature = "wgpu-backend")]
 use std::borrow::Cow;
@@ -1310,11 +1310,8 @@ impl WgpuBackend {
         // (~0.5 GB/s) blit on this unified-memory GPU. With
         // MAPPABLE_PRIMARY_BUFFERS we create buf_a already mapped (MAP_WRITE)
         // and memcpy the input straight into its (shared) memory — no staging.
-        let input_f32 = (negative_hit.is_none() && !combined && !dark && density_input.is_none())
-            .then(|| {
-                if let Some(tile) = tile {
-                    return Cow::Borrowed(tile.pixels.source());
-                }
+        let input_f32 =
+            (negative_hit.is_none() && !combined && !dark && tile.is_none()).then(|| {
                 scalars_to_f32(
                     &single_layer
                         .map_or(image, |layer| layer.exposure.image)
@@ -1356,6 +1353,10 @@ impl WgpuBackend {
             }
             buf
         };
+
+        if let Some(tile) = tile.filter(|_| density_input.is_none()) {
+            tiled::upload_source(self, &buf_a, p, tile.eval)?;
+        }
 
         // buf_b holds the final RGB. With MAPPABLE_PRIMARY_BUFFERS we add
         // MAP_READ so it can be mapped directly for a zero-copy readback,
@@ -4435,7 +4436,7 @@ fn build_highlight_boost_state(
     n_pixels: u32,
     img: &wgpu::Buffer,
     backend: &WgpuBackend,
-    peak: Option<f32>,
+    peak: Option<&wgpu::Buffer>,
 ) -> HighlightBoostState {
     use wgpu::util::DeviceExt;
     let n_values = n_pixels * 3;
@@ -4556,13 +4557,7 @@ fn build_highlight_boost_state(
         usage: wgpu::BufferUsages::UNIFORM,
     });
     if let Some(peak) = peak {
-        buffers.push(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("global_highlight_maximum"),
-                contents: bytemuck::bytes_of(&peak),
-                usage: wgpu::BufferUsages::STORAGE,
-            }),
-        );
+        buffers.push(peak.clone());
     }
     let final_max = buffers.last().expect("highlight reduction has output");
     let boost_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {

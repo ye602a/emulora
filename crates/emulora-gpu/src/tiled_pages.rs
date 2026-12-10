@@ -4,16 +4,31 @@ use tiled::Rect;
 use wgpu::util::DeviceExt;
 
 pub(super) struct GpuPages {
-    pub(super) canvas: [u32; 2],
+    pub(super) region: Rect,
     pub(super) side: u32,
     grid: [u32; 2],
     pages: Vec<(Rect, wgpu::Buffer)>,
 }
 
 impl GpuPages {
+    #[cfg(test)]
     pub(super) fn new(device: &wgpu::Device, canvas: [u32; 2], side: u32) -> Self {
-        let pages = tiled::tiles(canvas, side)
-            .map(|rect| {
+        Self::in_region(
+            device,
+            Rect {
+                origin: [0, 0],
+                size: canvas,
+            },
+            side,
+        )
+    }
+
+    pub(super) fn in_region(device: &wgpu::Device, region: Rect, side: u32) -> Self {
+        let pages = tiled::tiles(region.size, side)
+            .map(|mut rect| {
+                for axis in 0..2 {
+                    rect.origin[axis] += region.origin[axis];
+                }
                 (
                     rect,
                     device.create_buffer(&wgpu::BufferDescriptor {
@@ -28,9 +43,9 @@ impl GpuPages {
             })
             .collect();
         Self {
-            canvas,
+            region,
             side,
-            grid: canvas.map(|v| v.div_ceil(side)),
+            grid: region.size.map(|v| v.div_ceil(side)),
             pages,
         }
     }
@@ -73,8 +88,12 @@ impl GpuPages {
     }
 
     fn for_intersections(&self, area: Rect, mut visit: impl FnMut(&wgpu::Buffer, Rect, Rect)) {
-        let [x, y] = area.origin.map(|v| v / self.side);
-        let [end_x, end_y] = area.end().map(|v| v.div_ceil(self.side));
+        let Some(area) = area.intersection(self.region) else {
+            return;
+        };
+        let [x, y] = std::array::from_fn(|a| (area.origin[a] - self.region.origin[a]) / self.side);
+        let [end_x, end_y] =
+            std::array::from_fn(|a| (area.end()[a] - self.region.origin[a]).div_ceil(self.side));
         for row in y..end_y {
             for col in x..end_x {
                 let (rect, page) = self.page([col, row]);

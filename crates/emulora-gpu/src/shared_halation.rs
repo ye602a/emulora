@@ -71,7 +71,7 @@ impl WgpuBackend {
         p: &FilmChainParams<'_>,
         space: emulora_math::colorspace::RgbColorSpace,
         options: FilmRenderOptions<'_>,
-        peak: Option<f32>,
+        peak: Option<&wgpu::Buffer>,
         camera: Option<&DiffusionField<'_>>,
     ) -> Result<Option<SharedHalationField>, OutputError> {
         let Some(stride) = self.shared_halation_stride(p) else {
@@ -107,11 +107,10 @@ impl WgpuBackend {
                 ],
             };
             let eval = core.expand(size, deps.halo);
-            let input = tiled::read_source(p, eval);
             let tile = Tile {
                 eval,
                 stage,
-                pixels: tiled::TilePixels::Source(&input),
+                pixels: tiled::TilePixels::Source,
                 peak,
                 camera_field: camera,
                 halation_field: None,

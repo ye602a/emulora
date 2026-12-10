@@ -665,3 +665,97 @@ fn shared_halation_12_and_24_mp_cost_and_seams() {
         );
     }
 }
+
+#[test]
+fn resident_roi_consumes_only_intersecting_cores_without_intermediate_readbacks() {
+    use emulora_gpu::DisplayRegion;
+
+    let Some(mut gpu) = backend() else { return };
+    configure(&mut gpu, true, 137);
+    let photo = fixture(627, 463);
+    for scan_film in [false, true] {
+        let mut pipeline = pipeline(
+            scan_film,
+            GateFormat::FullFrame36,
+            RollAxis::Horizontal,
+            true,
+        );
+        pipeline.params.border_135 = None;
+        // Wide IIR with a bounded ROI apron, plus narrow dye-cloud FIR.
+        pipeline.params.film_render.grain.blur = 4.25;
+        pipeline.params.film_render.grain.blur_dye_clouds_um = 12.0;
+        pipeline.params.film_render.grain.micro_structure = [0.0, 0.0];
+        let crop = [131, 129, 227, 177];
+        let display = DisplayRegion {
+            crop,
+            width: 89,
+            height: 73,
+        };
+        let [x, y, width, height] = crop;
+        let options = FilmRenderOptions::default();
+        pipeline
+            .try_with_resident_color_params(&photo, |params, space| {
+                let mut pixels = 0;
+                let stats = gpu
+                    .with_tiled_film_output(
+                        params,
+                        space,
+                        options,
+                        Some(display),
+                        |_, _, output, core| {
+                            let [gx, gy] = core.canvas_origin;
+                            let [lx, ly] = core.local_origin;
+                            let [w, h] = core.size;
+                            assert!(
+                                gx >= x && gy >= y && gx + w <= x + width && gy + h <= y + height
+                            );
+                            assert!(lx + w <= output.width && ly + h <= output.height);
+                            pixels += w * h;
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                let covered = |origin: u32, extent: u32| {
+                    (origin + extent).div_ceil(stats.core_side) - origin / stats.core_side
+                };
+                assert_eq!(
+                    stats.output_tiles,
+                    u64::from(covered(x, width) * covered(y, height))
+                );
+                assert_eq!(pixels, width * height);
+                assert!(stats.wide_iir_carry);
+                assert_eq!(stats.peak_output_readback_bytes, 0);
+                assert_eq!(stats.internal_cpu_readback_bytes, 0);
+                assert_eq!(stats.internal_cpu_density_readback_bytes, 0);
+                let expected = gpu
+                    .run_film_chain_region_in_color_space(
+                        params,
+                        space,
+                        options,
+                        Some(DisplayRegion {
+                            crop,
+                            width,
+                            height,
+                        }),
+                    )
+                    .unwrap();
+                // Explicit test readback reuses the same tiled scheduler and reads only its cores.
+                let (actual, _) = gpu
+                    .render_tiled_f32_crop(params, space, options, Some(crop))
+                    .unwrap();
+                let worst = actual
+                    .data
+                    .iter()
+                    .zip(&expected.data)
+                    .map(|(a, b)| emulora_math::precision::to_f32((a - b).abs()))
+                    .fold(0., f32::max);
+                eprintln!(
+                    "Vulkan ROI scan_film={scan_film}, {} cores, max FP32 error {worst}",
+                    stats.output_tiles
+                );
+                assert!(worst <= 2.0 / 65535., "ROI FP32 error {worst}");
+            })
+            .unwrap()
+            .expect("spectral GPU route");
+    }
+}

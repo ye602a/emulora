@@ -17,6 +17,8 @@ pub mod wgpu_backend;
 /// The exact wgpu version of the host-device contract.
 #[cfg(feature = "wgpu-backend")]
 pub use wgpu;
+#[cfg(feature = "wgpu-backend")]
+pub use wgpu_backend::TileCore;
 
 use emulora_math::image::ImageBuf;
 

@@ -15,7 +15,15 @@ pub struct TiledExportConfig {
     pub max_core_side: u32,
 }
 
-/// Observations from one successful full-canvas tiled export.
+/// Coordinates of the valid output inside a tile's evaluated film buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileCore {
+    pub canvas_origin: [u32; 2],
+    pub local_origin: [u32; 2],
+    pub size: [u32; 2],
+}
+
+/// Observations from one successful tiled render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TiledExecution {
     pub core_side: u32,
@@ -23,6 +31,7 @@ pub struct TiledExecution {
     /// Largest final FP32 readback buffer, excluding internal transfers.
     pub peak_output_readback_bytes: u64,
     pub wide_iir_carry: bool,
+    pub density_workspace_bytes: u64,
     pub internal_cpu_readback_bytes: u64,
     pub internal_cpu_density_readback_bytes: u64,
 }
@@ -69,6 +78,22 @@ impl Rect {
         Self { origin, size }
     }
 
+    pub(super) fn intersection(self, other: Self) -> Option<Self> {
+        let origin = std::array::from_fn(|a| self.origin[a].max(other.origin[a]));
+        let size =
+            std::array::from_fn(|a| self.end()[a].min(other.end()[a]).saturating_sub(origin[a]));
+        size.into_iter()
+            .all(|n| n != 0)
+            .then_some(Self { origin, size })
+    }
+
+    fn from_crop([x, y, w, h]: [u32; 4]) -> Self {
+        Self {
+            origin: [x, y],
+            size: [w, h],
+        }
+    }
+
     pub fn samples(self) -> usize {
         self.size[0] as usize * self.size[1] as usize * 3
     }
@@ -80,14 +105,6 @@ impl Rect {
             let start = (row as usize * width as usize + x as usize) * 3;
             start..start + self.size[0] as usize * 3
         })
-    }
-
-    pub fn read<T: Copy>(self, data: &[T], width: u32) -> Vec<T> {
-        let mut result = Vec::with_capacity(self.samples());
-        for row in self.rows(width) {
-            result.extend_from_slice(&data[row]);
-        }
-        result
     }
 
     pub fn write<T: Copy>(self, data: &mut [T], width: u32, tile: &[T]) {
@@ -133,28 +150,48 @@ pub(super) fn should_tile(
     pixels > config.soft_plane_limit_bytes / 12 || !plane_fits(size, limits, highlight_boost)
 }
 
-pub(super) fn read_source(p: &FilmChainParams<'_>, eval: Rect) -> Vec<f32> {
-    let [left, top] = p
+pub(super) fn upload_source(
+    backend: &WgpuBackend,
+    target: &wgpu::Buffer,
+    p: &FilmChainParams<'_>,
+    eval: Rect,
+) -> Result<(), OutputError> {
+    let content = p
         .border_135
         .as_ref()
         .map_or([0, 0], |border| [border.content[0], border.content[1]]);
-    let [x, y] = eval.origin;
-    let [right, bottom] = eval.end();
-    let width = p.image.width;
-    let height = p.image.height;
-    let start_x = x.max(left);
-    let end_x = right.min(left + width);
-    let mut result = vec![0.0; eval.samples()];
-    if start_x < end_x {
-        let count = (end_x - start_x) as usize * 3;
-        for row in y.max(top)..bottom.min(top + height) {
-            let from = ((row - top) as usize * width as usize + (start_x - left) as usize) * 3;
-            let to = ((row - y) as usize * eval.size[0] as usize + (start_x - x) as usize) * 3;
-            result[to..to + count]
-                .copy_from_slice(&scalars_to_f32(&p.image.data[from..from + count]));
+    let source = Rect {
+        origin: content,
+        size: [p.image.width, p.image.height],
+    };
+    if eval == source {
+        backend.queue.write_buffer(
+            target,
+            0,
+            bytemuck::cast_slice(&scalars_to_f32(&p.image.data)),
+        );
+        return Ok(());
+    }
+    let bytes = wgpu::BufferSize::new(eval.samples() as u64 * 4).unwrap();
+    let mut staging = backend
+        .queue
+        .write_buffer_with(target, 0, bytes)
+        .ok_or(OutputError::GpuFailure)?;
+    if source.intersection(eval) != Some(eval) {
+        staging.slice(..).fill(0);
+    }
+    if let Some(overlap) = source.intersection(eval) {
+        let from = overlap.relative_to(source);
+        let to = overlap.relative_to(eval);
+        let from = Rect::from_crop(from.crop);
+        let to = Rect::from_crop(to.crop);
+        for (dst, src) in to.rows(eval.size[0]).zip(from.rows(p.image.width)) {
+            staging
+                .slice(dst.start * 4..dst.end * 4)
+                .copy_from_slice(bytemuck::cast_slice(&scalars_to_f32(&p.image.data[src])));
         }
     }
-    result
+    Ok(())
 }
 
 #[derive(Default)]
@@ -226,22 +263,15 @@ pub(super) enum TileStage {
 }
 
 pub(super) enum TilePixels<'a> {
-    Source(&'a [f32]),
+    Source,
     Density(&'a GpuPages),
 }
 
 impl<'a> TilePixels<'a> {
     pub(super) fn density(&self) -> Option<&'a GpuPages> {
-        match self {
+        match *self {
+            Self::Source => None,
             Self::Density(pages) => Some(pages),
-            Self::Source(_) => None,
-        }
-    }
-
-    pub(super) fn source(&self) -> &'a [f32] {
-        match self {
-            Self::Source(samples) => samples,
-            Self::Density(_) => unreachable!("GPU density is only read by the encoder"),
         }
     }
 }
@@ -250,7 +280,7 @@ pub(super) struct Tile<'a> {
     pub eval: Rect,
     pub stage: TileStage,
     pub pixels: TilePixels<'a>,
-    pub peak: Option<f32>,
+    pub peak: Option<&'a wgpu::Buffer>,
     pub camera_field: Option<&'a DiffusionField<'a>>,
     pub halation_field: Option<&'a SharedHalationField>,
     pub enlarger_field: Option<&'a DiffusionField<'a>>,
@@ -369,9 +399,28 @@ impl Dependencies {
     }
 }
 
-pub(super) struct DiffusionField<'a, Samples = Vec<f32>> {
+pub(super) struct DiffusionField<'a, Samples = GpuPages> {
     pub(super) plan: Cow<'a, DiffusionGpuPlan>,
     pub(super) values: Samples,
+}
+
+fn diffusion_crop(plan: &DiffusionGpuPlan, area: Rect) -> Rect {
+    let small = [plan.small_w, plan.small_h];
+    let factor = (plan.d as f32).recip();
+    let grid_index = |pixel: u32, axis: usize| {
+        ((pixel as f32 + 0.5) * factor - 0.5).clamp(0.0, (small[axis] - 1) as f32) as u32
+    };
+    let origin = std::array::from_fn(|a| grid_index(area.origin[a], a).saturating_sub(1));
+    let end = area.end();
+    let size = std::array::from_fn(|a| (grid_index(end[a] - 1, a) + 3).min(small[a]) - origin[a]);
+    Rect { origin, size }
+}
+
+fn diffusion_samples(plan: &DiffusionGpuPlan, low: Rect, size: [u32; 2]) -> Rect {
+    let origin = low.origin.map(|v| v * plan.d);
+    let end = low.end();
+    let size = std::array::from_fn(|a| end[a].saturating_mul(plan.d).min(size[a]) - origin[a]);
+    Rect { origin, size }
 }
 
 impl DiffusionField<'_> {
@@ -383,22 +432,9 @@ impl DiffusionField<'_> {
         target: &wgpu::Buffer,
         label: &'static str,
     ) {
-        let small = [self.plan.small_w, self.plan.small_h];
-        let factor = (self.plan.d as f32).recip();
-        let grid_index = |pixel: u32, axis: usize| {
-            ((pixel as f32 + 0.5) * factor - 0.5).clamp(0.0, (small[axis] - 1) as f32) as u32
-        };
-        let origin = std::array::from_fn(|a| grid_index(tile.eval.origin[a], a).saturating_sub(1));
-        let end = tile.eval.end();
-        let size =
-            std::array::from_fn(|a| (grid_index(end[a] - 1, a) + 3).min(small[a]) - origin[a]);
-        let low = Rect { origin, size };
+        let low = diffusion_crop(&self.plan, tile.eval);
         let input = tile.workspace.plane(&backend.device, label, low);
-        backend.queue.write_buffer(
-            &input,
-            0,
-            bytemuck::cast_slice(&low.read(&self.values, small[0])),
-        );
+        self.values.read(backend, encoder, (&input, low));
         build_diffusion_upsample(
             backend,
             tile.eval.size,
@@ -413,9 +449,9 @@ impl DiffusionField<'_> {
 }
 
 struct DiffusionScan<'a> {
-    counters: &'a TileWorkspace,
+    output: Option<Rect>,
     stage: TileStage,
-    peak: Option<f32>,
+    peak: Option<&'a wgpu::Buffer>,
     camera: Option<&'a DiffusionField<'a>>,
     halation: Option<&'a SharedHalationField>,
     density: Option<&'a GpuPages>,
@@ -555,66 +591,57 @@ impl WgpuBackend {
         );
         let boost = scan.density.is_none() && p.highlight_boost.is_some();
         let side = self.tile_side(size, &deps, boost)?;
-        let mut area = vec![0.0; output_channel_count(small[0], small[1])? as usize];
-        for low in tiles(small, (side / plan.d).max(1)) {
+        let radius = low_radius(plan);
+        let output = scan.output.map_or(
+            Rect {
+                origin: [0, 0],
+                size: small,
+            },
+            |area| diffusion_crop(plan, area),
+        );
+        let input = output.expand(small, radius);
+        let area = GpuPages::in_region(&self.device, input, (side / plan.d).max(1));
+        for &(low, _) in area.iter() {
             options.check_cancelled()?;
-            let origin = low.origin.map(|v| v * plan.d);
-            let end = low.end();
-            let core = Rect {
-                origin,
-                size: std::array::from_fn(|a| {
-                    end[a].saturating_mul(plan.d).min(size[a]) - origin[a]
-                }),
-            };
+            let core = diffusion_samples(plan, low, size);
             let eval = core.expand(size, deps.halo);
-            let data = scan.density.is_none().then(|| read_source(p, eval));
             let tile = Tile {
                 eval,
                 stage: scan.stage,
-                pixels: match scan.density {
-                    Some(density) => TilePixels::Density(density),
-                    None => TilePixels::Source(data.as_deref().unwrap()),
-                },
+                pixels: scan.density.map_or(TilePixels::Source, TilePixels::Density),
                 peak: scan.peak,
                 camera_field: scan.camera,
                 halation_field: scan.halation,
                 enlarger_field: None,
                 workspace: &workspace,
             };
-            let block =
-                self.read_tile_f32(p, space, options, &tile, Some(core.relative_to(eval)))?;
-            low.write(&mut area, small[0], &block);
+            self.with_film_output_impl(
+                FilmInput::Tiled(p, &tile),
+                space,
+                options,
+                Some(core.relative_to(eval)),
+                |_, encoder, reduced| {
+                    debug_assert_eq!([reduced.width, reduced.height], low.size);
+                    area.write(self, encoder, (reduced.buffer, low), low);
+                    Ok(())
+                },
+                Ok,
+            )?;
         }
 
-        let radius = low_radius(plan);
         let side = self.tile_side(small, &Dependencies { halo: radius }, false)?;
-        let mut values = vec![0.0; area.len()];
-        for core in tiles(small, side) {
+        let values = GpuPages::in_region(&self.device, output, side);
+        for &(core, _) in values.iter() {
             options.check_cancelled()?;
             let eval = core.expand(small, radius);
             let blur =
                 build_diffusion_blur(&self.device, plan, eval.size, self, Some(&workspace), None);
-            self.queue.write_buffer(
-                &blur.small_in,
-                0,
-                bytemuck::cast_slice(&eval.read(&area, small[0])),
-            );
             let mut encoder = self.device.create_command_encoder(&Default::default());
+            area.read(self, &mut encoder, (&blur.small_in, eval));
             blur.encode(&mut encoder);
-            let crop = self.encode_display_region_in_workspace(
-                &mut encoder,
-                &blur.small_acc,
-                eval.size,
-                core.relative_to(eval),
-                Some(&workspace),
-                false,
-            )?;
-            let block = self.read_tile_buffer(encoder, &crop, &workspace, options)?;
-            core.write(&mut values, small[0], &block);
+            values.write(self, &mut encoder, (&blur.small_acc, eval), core);
+            self.submit_tile(encoder, options)?;
         }
-        scan.counters.internal_readback_bytes.set(
-            scan.counters.internal_readback_bytes.get() + workspace.internal_readback_bytes.get(),
-        );
         Ok(DiffusionField {
             plan: Cow::Borrowed(plan),
             values,
@@ -627,19 +654,32 @@ impl WgpuBackend {
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
         workspace: &TileWorkspace,
-    ) -> Result<(Option<f32>, Option<DiffusionField<'a>>), OutputError> {
+    ) -> Result<(Option<wgpu::Buffer>, Option<DiffusionField<'a>>), OutputError> {
         let size = canvas(p);
         let mut peak = None;
         if p.highlight_boost.is_some() {
             let deps = Dependencies::new(p, TileStage::Peak, false, false);
             let side = self.tile_side(size, &deps, true)?;
-            let mut maximum = f32::MIN;
+            use wgpu::util::DeviceExt;
+            let maximum = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tiled highlight peak"),
+                    contents: bytemuck::bytes_of(&f32::MIN),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let shader = self.cached_pipeline(
+                include_str!("tiled_peak.wgsl"),
+                &[
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                ],
+            );
             for eval in tiles(size, side) {
                 options.check_cancelled()?;
-                let data = read_source(p, eval);
                 let tile = Tile {
                     eval,
-                    pixels: TilePixels::Source(&data),
+                    pixels: TilePixels::Source,
                     stage: TileStage::Peak,
                     peak: None,
                     camera_field: None,
@@ -647,8 +687,34 @@ impl WgpuBackend {
                     enlarger_field: None,
                     workspace,
                 };
-                let values = self.read_tile_f32(p, space, options, &tile, None)?;
-                maximum = maximum.max(values[0]);
+                self.with_film_output_impl(
+                    FilmInput::Tiled(p, &tile),
+                    space,
+                    options,
+                    None,
+                    |device, encoder, output| {
+                        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("tiled highlight maximum"),
+                            layout: &shader.layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: output.buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: maximum.as_entire_binding(),
+                                },
+                            ],
+                        });
+                        let mut pass = encoder.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&shader.pipeline);
+                        pass.set_bind_group(0, &group, &[]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                        Ok(())
+                    },
+                    Ok,
+                )?;
             }
             peak = Some(maximum);
         }
@@ -665,8 +731,8 @@ impl WgpuBackend {
                     options,
                     DiffusionScan {
                         stage: TileStage::CameraGrid,
-                        counters: workspace,
-                        peak,
+                        output: None,
+                        peak: peak.as_ref(),
                         camera: None,
                         halation: None,
                         density: None,
@@ -677,22 +743,27 @@ impl WgpuBackend {
         Ok((peak, camera_field))
     }
 
-    pub(super) fn render_tiles<T: Copy + Default>(
+    pub(super) fn visit_output_tiles(
         &self,
         p: &FilmChainParams<'_>,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
-        mut read_core: impl FnMut(
-            &Tile<'_>,
-            FilmRenderOptions<'_>,
-            Rect,
-            &mut [T],
-        ) -> Result<(), OutputError>,
-    ) -> Result<(Vec<T>, TiledExecution), OutputError> {
+        region: Option<DisplayRegion>,
+        mut consume: impl FnMut(&Tile<'_>, FilmRenderOptions<'_>, Rect) -> Result<(), OutputError>,
+    ) -> Result<TiledExecution, OutputError> {
         options.check_cancelled()?;
         crate::output::validate_rgb_image(p.image)?;
         let size = canvas(p);
-        let channels = output_channel_count(size[0], size[1])? as usize;
+        let output = if let Some(region) = region {
+            region.validate(size[0], size[1])?;
+            Rect::from_crop(region.crop)
+        } else {
+            output_channel_count(size[0], size[1])?;
+            Rect {
+                origin: [0, 0],
+                size,
+            }
+        };
         let options = FilmRenderOptions {
             source: None,
             isolate_photo_caches: true,
@@ -706,8 +777,32 @@ impl WgpuBackend {
         let workspace = TileWorkspace::default();
         let (peak, camera_field) = self.prepare_tiled_front(p, space, options, &workspace)?;
         let halation_field =
-            self.build_shared_halation(p, space, options, peak, camera_field.as_ref())?;
+            self.build_shared_halation(p, space, options, peak.as_ref(), camera_field.as_ref())?;
+        let enlarger = p
+            .enlarger_diffusion
+            .as_ref()
+            .filter(|plan| !p.scan_film && shared_grid(plan, size));
+        let deps = Dependencies::new(
+            p,
+            TileStage::Output,
+            wide_grain.is_some(),
+            halation_field.is_some(),
+        );
+        let output_eval = output.expand(size, deps.halo);
+        let mut density_workspace_bytes = 0;
         let density = if let Some(grain) = wide_grain {
+            let mut work = output_eval;
+            if let Some(plan) = enlarger {
+                let low = diffusion_crop(plan, output_eval)
+                    .expand([plan.small_w, plan.small_h], low_radius(plan));
+                let input = diffusion_samples(plan, low, size);
+                let origin = std::array::from_fn(|a| work.origin[a].min(input.origin[a]));
+                work = Rect {
+                    origin,
+                    size: std::array::from_fn(|a| work.end()[a].max(input.end()[a]) - origin[a]),
+                };
+            }
+            let work = work.expand(size, layered_grain::iir_apron(grain));
             let reference = self
                 .grain_reference
                 .map(|r| {
@@ -716,7 +811,9 @@ impl WgpuBackend {
                     })
                 })
                 .unwrap_or_default();
-            let grain = layered_grain::TiledGrain::new(self, grain, size, reference, options)?;
+            let grain =
+                layered_grain::TiledGrain::new(self, grain, work, size[0], reference, options)?;
+            density_workspace_bytes = grain.workspace_bytes();
             let deps = Dependencies::new(p, TileStage::Density, false, halation_field.is_some());
             let side = self.tile_side_for_stage(
                 p,
@@ -726,15 +823,17 @@ impl WgpuBackend {
                     .as_ref()
                     .map_or(0, SharedHalationField::grid_pixels),
             )?;
-            for core in tiles(size, side) {
+            for mut core in tiles(work.size, side) {
                 options.check_cancelled()?;
+                for axis in 0..2 {
+                    core.origin[axis] += work.origin[axis];
+                }
                 let eval = core.expand(size, deps.halo);
-                let input = read_source(p, eval);
                 let tile = Tile {
                     eval,
-                    pixels: TilePixels::Source(&input),
+                    pixels: TilePixels::Source,
                     stage: TileStage::Density,
-                    peak,
+                    peak: peak.as_ref(),
                     camera_field: camera_field.as_ref(),
                     halation_field: halation_field.as_ref(),
                     enlarger_field: None,
@@ -759,10 +858,7 @@ impl WgpuBackend {
             None
         };
 
-        let enlarger_field = p
-            .enlarger_diffusion
-            .as_ref()
-            .filter(|plan| !p.scan_film && shared_grid(plan, size))
+        let enlarger_field = enlarger
             .map(|plan| {
                 self.build_diffusion_field(
                     p,
@@ -771,8 +867,8 @@ impl WgpuBackend {
                     options,
                     DiffusionScan {
                         stage: TileStage::EnlargerGrid,
-                        counters: &workspace,
-                        peak,
+                        output: region.map(|_| output_eval),
+                        peak: peak.as_ref(),
                         camera: camera_field.as_ref(),
                         halation: halation_field.as_ref(),
                         density: density.as_ref(),
@@ -780,12 +876,6 @@ impl WgpuBackend {
                 )
             })
             .transpose()?;
-        let deps = Dependencies::new(
-            p,
-            TileStage::Output,
-            density.is_some(),
-            halation_field.is_some(),
-        );
         let side = self.tile_side_for_stage(
             p,
             TileStage::Output,
@@ -794,43 +884,36 @@ impl WgpuBackend {
                 .as_ref()
                 .map_or(0, SharedHalationField::grid_pixels),
         )?;
-        let mut data = vec![T::default(); channels];
         let mut output_tiles = 0;
-        let mut peak_output_readback_bytes = 0;
-        for core in tiles(size, side) {
+        for core in tiles(size, side).filter_map(|core| core.intersection(output)) {
             options.check_cancelled()?;
             let eval = core.expand(size, deps.halo);
-            let input = density.is_none().then(|| read_source(p, eval));
             let tile = Tile {
                 eval,
-                pixels: match &density {
-                    Some(density) => TilePixels::Density(density),
-                    None => TilePixels::Source(input.as_deref().unwrap()),
-                },
+                pixels: density
+                    .as_ref()
+                    .map_or(TilePixels::Source, TilePixels::Density),
                 stage: TileStage::Output,
-                peak,
+                peak: peak.as_ref(),
                 camera_field: camera_field.as_ref(),
                 halation_field: halation_field.as_ref(),
                 enlarger_field: enlarger_field.as_ref(),
                 workspace: &workspace,
             };
-            read_core(&tile, options, core, &mut data)?;
+            consume(&tile, options, core)?;
             output_tiles += 1;
-            peak_output_readback_bytes = peak_output_readback_bytes.max(core.samples() as u64 * 4);
             tracing::debug!(target: "emulora_gpu::tiled_export::output_core", origin = ?core.origin, size = ?core.size, "output core completed");
         }
         options.check_cancelled()?;
-        Ok((
-            data,
-            TiledExecution {
-                core_side: side,
-                output_tiles,
-                peak_output_readback_bytes,
-                wide_iir_carry: density.is_some(),
-                internal_cpu_readback_bytes: workspace.internal_readback_bytes.get(),
-                internal_cpu_density_readback_bytes: workspace.density_readback_bytes.get(),
-            },
-        ))
+        Ok(TiledExecution {
+            core_side: side,
+            output_tiles,
+            peak_output_readback_bytes: 0,
+            wide_iir_carry: density.is_some(),
+            density_workspace_bytes,
+            internal_cpu_readback_bytes: workspace.internal_readback_bytes.get(),
+            internal_cpu_density_readback_bytes: workspace.density_readback_bytes.get(),
+        })
     }
 }
 
