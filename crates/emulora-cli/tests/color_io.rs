@@ -69,9 +69,24 @@ fn cli_embeds_color_profiles_in_png_jpeg_and_rgb16_tiff() {
     let read = load_photo(&input).unwrap();
     assert_eq!(read.primaries.color_space(), Some(RgbColorSpace::DisplayP3));
     assert_eq!(read.pixels.width, 2);
+    let acescg_input = scratch.path().join("线性 AP1.png");
+    PhotoFormat::Png
+        .write(
+            &acescg_input,
+            PhotoColor::output("AP1", false).unwrap(),
+            2,
+            2,
+            PhotoPixels::Rgb8(&pixels),
+        )
+        .unwrap();
 
     for space in RgbColorSpace::ALL {
-        let encoded = space != RgbColorSpace::Aces2065;
+        let input = if space == RgbColorSpace::AcesCg {
+            &acescg_input
+        } else {
+            &input
+        };
+        let encoded = !space.is_linear_working_space();
         let params = json!({
             "camera": {"auto_exposure": false},
             "io": {
@@ -89,7 +104,7 @@ fn cli_embeds_color_profiles_in_png_jpeg_and_rgb16_tiff() {
             let output = scratch
                 .path()
                 .join(format!("输出 {}.{extension}", space.name()));
-            let run = render(&input, &output, &recipe);
+            let run = render(input, &output, &recipe);
             assert!(
                 run.status.success(),
                 "{}",
@@ -197,13 +212,21 @@ fn linear_wide_export_keeps_linear_icc_and_aces_refuses_encoding() {
     assert_embedded_profile(&output, &expected.icc_profile().unwrap());
     let saved = std::fs::read(&output).unwrap();
 
-    params["io"]["output_color_space"] = "ACES2065-1".into();
     params["io"]["output_cctf_encoding"] = true.into();
-    std::fs::write(&recipe, params.to_string()).unwrap();
-    let run = render(&input, &output, &recipe);
-    assert!(!run.status.success());
-    assert!(String::from_utf8_lossy(&run.stderr).contains("ACES2065-1 output is linear"));
-    assert_eq!(std::fs::read(&output).unwrap(), saved);
+    for (name, canonical) in [
+        ("ACES2065-1", "ACES2065-1"),
+        ("ACEScg", "ACEScg"),
+        ("AP1", "ACEScg"),
+    ] {
+        params["io"]["output_color_space"] = name.into();
+        std::fs::write(&recipe, params.to_string()).unwrap();
+        let run = render(&input, &output, &recipe);
+        assert!(!run.status.success());
+        assert!(String::from_utf8_lossy(&run.stderr).contains(&format!(
+            "{canonical} output is linear and cannot enable CCTF encoding"
+        )));
+        assert_eq!(std::fs::read(&output).unwrap(), saved);
+    }
 }
 
 #[test]

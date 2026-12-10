@@ -192,21 +192,24 @@ fn wide_gamut_transfers_and_gamut_mapping_match_cpu_and_vulkan() {
             .unwrap()
             .unwrap();
         assert_pixels_equal(&encoded, &typed);
-        let invalid = pipeline
-            .try_with_resident_color_params(&input, |params, _| {
-                gpu.run_film_chain_region_in_color_space(
-                    params,
-                    RgbColorSpace::Aces2065,
-                    options(190),
-                    None,
-                )
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            invalid.err(),
-            Some(emulora_gpu::OutputRequestError::LinearOnlyOutput)
-        );
+        for (working, expected) in [
+            (
+                RgbColorSpace::Aces2065,
+                emulora_gpu::OutputRequestError::LinearOnlyOutput,
+            ),
+            (
+                RgbColorSpace::AcesCg,
+                emulora_gpu::OutputRequestError::LinearOnlyAcesCgOutput,
+            ),
+        ] {
+            let invalid = pipeline
+                .try_with_resident_color_params(&input, |params, _| {
+                    gpu.run_film_chain_region_in_color_space(params, working, options(190), None)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(invalid.err(), Some(expected));
+        }
         if space != RgbColorSpace::Srgb {
             assert_eq!(pipeline.try_with_resident_params(&input, |_| ()), Ok(None),);
         }

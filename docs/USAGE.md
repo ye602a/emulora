@@ -56,8 +56,11 @@ power curve, ProPhoto RGB uses ROMM RGB, and Rec. 2020 uses the BT.2020
 transfer. PNG, JPEG and RGB16 TIFF carry a matching matrix ICC profile,
 including a linear tone curve when encoding is disabled. The GUI converts
 its screen preview to sRGB and keeps the selected primaries in the saved file.
-For CLI ACES2065-1 output, set encoding to `false` and use `off` for perceptual
-gamut compression. Attempts to encode ACES2065-1 return an error.
+For linear ACEScg (AP1) or ACES2065-1 (AP0) output, set encoding to `false`
+and gamut compression to `off`. Recipes accept `"ACEScg"` or `"AP1"` for
+input and output. Hosts can also set `io.output_unclamped_linear` to `true`
+with a float sink to retain negative and above-one samples. The
+`negative_scan_ap0_v1` calibration still requires linear AP0 transmission.
 
 ### Multiple exposure
 
@@ -178,7 +181,7 @@ Hosts with an exclusively owned pipeline can switch the recipe using `Pipeline::
     --paper kodak_portra_endura --params look.json --size 65 -o portra.cube
 ```
 
-For an sRGB JPEG/PNG or RAW comparison, set `look.json` to `{"io":{"input_color_space":"sRGB"}}` plus any desired look settings. Feed **decoded, linear** RGB to the LUT. Without overrides, the cube input uses the standalone TIFF convention of linear ProPhoto RGB. The grid also accepts Display P3, Adobe RGB, Rec. 2020 and ACES2065-1 input primaries. Its input domain is [0,1], with 2–65 points per axis, red varying fastest. Output uses sRGB primaries, clipped to [0,1], with sRGB encoding by default or linear output when `io.output_cctf_encoding=false`. The header identifies the route, input, output, spectral method, actual backend and source profile credits.
+For an sRGB JPEG/PNG or RAW comparison, set `look.json` to `{"io":{"input_color_space":"sRGB"}}` plus any desired look settings. Feed **decoded, linear** RGB to the LUT. Without overrides, the cube input uses the standalone TIFF convention of linear ProPhoto RGB. The grid also accepts Display P3, Adobe RGB, Rec. 2020, ACES2065-1 and ACEScg input primaries. Its input domain is [0,1], with 2–65 points per axis, red varying fastest. Output uses sRGB primaries, clipped to [0,1], with sRGB encoding by default or linear output when `io.output_cctf_encoding=false`. The header identifies the route, input, output, spectral method, actual backend and source profile credits.
 
 The bake keeps fixed exposure, local DIR, calibrated print filters, preflash, fitted print chemistry, scanner correction and supported output gamut compression. It omits metering, frame-normalized highlight boost, grain, glare, spatial DIR, optical diffusion and sharpening, borders and resampling. It evaluates the spectral integrations directly. Compare it with a photo rendered with those same pointwise settings on the same backend. A LUT interpolates between samples. Scene values above 1 lie outside its sampled domain. See the [measured interpolation errors](ENGINE_STUDIES.md#spectral-cube-export).
 

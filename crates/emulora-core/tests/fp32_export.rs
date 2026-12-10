@@ -16,7 +16,7 @@ use emulora_gpu::{
     wgpu_backend::{TiledExportConfig, WgpuBackend},
 };
 use emulora_math::{
-    colorspace::RgbColorSpace,
+    colorspace::{RgbColorSpace, mat3_product_f64},
     image::ImageBuf,
     precision::{from_f32, to_f32},
 };
@@ -117,6 +117,158 @@ fn stats(label: &str, samples: &[f32]) {
         count(|v| v == 0.0),
         count(|v| v == 1.0)
     );
+}
+
+const AP1_TO_AP0: [[f64; 3]; 3] = [
+    [0.6954522414, 0.1406786965, 0.1638690622],
+    [0.0447945634, 0.8596711185, 0.0955343182],
+    [-0.0055258826, 0.0040252103, 1.0015006723],
+];
+
+fn convert_rgb(image: &mut ImageBuf, matrix: [[f64; 3]; 3]) {
+    for pixel in image.data.as_chunks_mut::<3>().0 {
+        *pixel = emulora_core::mallett::apply(&matrix, pixel.map(|v| v as f64))
+            .map(emulora_math::precision::from_f64);
+    }
+}
+
+#[test]
+fn native_acescg_matches_ap0_reference_for_paper_and_slide() {
+    let cpu = RenderSession::cpu();
+    let vulkan = gpu().map(|gpu| {
+        let (device, queue) = gpu.compute_device();
+        println!("ACEScg Vulkan adapter: {:?}", device.adapter_info());
+        let config = GpuConfig {
+            tiled_rgb16: TiledExportConfig {
+                soft_plane_limit_bytes: 64 * 1024,
+                max_core_side: 8,
+            },
+            ..Default::default()
+        };
+        RenderSession::from_shared_device(device.clone(), queue.clone(), None, config).unwrap()
+    });
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let ap0_to_ap1 = mat3_product_f64(
+        RgbColorSpace::AcesCg.xyz_to_rgb(),
+        RgbColorSpace::Aces2065.rgb_to_xyz(),
+    );
+    let patches = [
+        [0.015, 0.015, 0.015],
+        [0.18, 0.18, 0.18],
+        [0.8, 0.8, 0.8],
+        [0.65, 0.12, 0.06],
+        [0.12, 0.55, 0.13],
+        [0.06, 0.14, 0.65],
+        [0.75, 0.65, 0.12],
+    ];
+    let mut ap1 = ImageBuf::new(19, 13);
+    for (i, pixel) in ap1.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        *pixel = patches[(i + i / 19) % patches.len()].map(from_f32);
+    }
+    let mut ap0 = ap1.clone();
+    convert_rgb(&mut ap0, AP1_TO_AP0);
+    let render = |session: &RenderSession, pipeline: &Pipeline, input, sink| {
+        let (output, receipt) = session
+            .plan(
+                pipeline,
+                FrameSource::Single(input),
+                sink,
+                Default::default(),
+            )
+            .unwrap()
+            .render()
+            .unwrap();
+        assert_eq!(receipt.gpu_resident, session.backend().is_gpu());
+        let FrameOutput::Float(output) = output else {
+            panic!("expected float output");
+        };
+        output
+    };
+
+    for (stock, scan_film) in [("kodak_portra_400", false), ("kodak_ektachrome_100", true)] {
+        let film = load_profile_by_name(&data, stock).unwrap();
+        let paper = load_profile_by_name(&data, "kodak_portra_endura").unwrap();
+        for method in ["hanatos2025", "mallett2019"] {
+            let mut params = RuntimeParams::default();
+            params.settings.rgb_to_raw_method = method.into();
+            params.io.scan_film = scan_film;
+            params.io.input_color_space = "ACEScg".into();
+            params.io.output_color_space = "AP1".into();
+            params.io.output_cctf_encoding = false;
+            params.io.output_unclamped_linear = true;
+            params.io.output_gamut_compress.algorithm = "off".into();
+            params.film_render.grain.active = false;
+            params.film_render.halation.active = false;
+            params.film_render.glare.active = false;
+            params.print_render.glare.active = false;
+            params.scanner.unsharp_mask = [0.0; 2];
+            let native =
+                Pipeline::new_with_spectral(film.clone(), paper.clone(), params, &data).unwrap();
+            let mut reference = native.params.clone();
+            reference.io.input_color_space = "ACES2065-1".into();
+            reference.io.output_color_space = "ACES2065-1".into();
+            let reference = native.refreshed(reference).unwrap();
+            let standard = |pipeline: &Pipeline| {
+                let mut params = pipeline.params.clone();
+                params.io.output_unclamped_linear = false;
+                pipeline.refreshed(params).unwrap()
+            };
+            let native_standard = standard(&native);
+            let reference_standard = standard(&reference);
+
+            for (label, session, sink) in [
+                ("CPU", Some(&cpu), Sink::Float),
+                ("Vulkan whole", vulkan.as_ref(), Sink::Float),
+                ("Vulkan tiled", vulkan.as_ref(), Sink::TiledExportF32),
+            ] {
+                let Some(session) = session else { continue };
+                let expected = render(session, &reference, &ap0, sink);
+                let mut expected_ap1 = expected.clone();
+                convert_rgb(&mut expected_ap1, ap0_to_ap1);
+                let direct = values(&render(session, &native, &ap1, sink));
+                let reference_ap1 = values(&expected_ap1);
+                let error = max_diff(&direct, &reference_ap1);
+                println!("{stock} {method} {label} unclamped max AP1 error: {error:.9}");
+                assert!(direct.iter().chain(&reference_ap1).all(|v| v.is_finite()) && error < 1e-5);
+
+                let standard = values(&render(session, &native_standard, &ap1, sink));
+                // Clipping depends on the RGB basis, so this parity fixture
+                // keeps its output inside both RGB cubes.
+                assert!(
+                    direct
+                        .iter()
+                        .chain(&values(&expected))
+                        .all(|v| (0.0..=1.0).contains(v))
+                );
+                assert_eq!(standard, direct);
+                if session.backend().is_gpu() && matches!(sink, Sink::Float) {
+                    let (output, receipt) = session
+                        .plan(
+                            &native_standard,
+                            FrameSource::Single(&ap1),
+                            Sink::Rgb16 { region: None },
+                            Default::default(),
+                        )
+                        .unwrap()
+                        .render()
+                        .unwrap();
+                    let FrameOutput::Rgb16(packed) = output else {
+                        panic!("expected packed RGB16 output");
+                    };
+                    assert!(receipt.gpu_resident);
+                    assert_eq!(packed.data.len(), standard.len());
+                    for (code, sample) in packed.data.into_iter().zip(&standard) {
+                        assert!(code.abs_diff((f64::from(*sample) * 65535.0).round() as u16) <= 1);
+                    }
+                }
+                let mut standard_reference = render(session, &reference_standard, &ap0, sink);
+                convert_rgb(&mut standard_reference, ap0_to_ap1);
+                let standard_error = max_diff(&standard, &values(&standard_reference));
+                println!("{stock} {method} {label} standard max AP1 error: {standard_error:.9}");
+                assert!(standard_error < 1e-5);
+            }
+        }
+    }
 }
 
 #[test]
@@ -230,8 +382,30 @@ fn step1_linear_scan() {
         assert!(pipeline.refresh_in_place(params.clone()));
         let encoded = render(&pipeline);
         params.io.output_unclamped_linear = false;
-        assert!(pipeline.refresh_in_place(params));
+        assert!(pipeline.refresh_in_place(params.clone()));
         assert_eq!(render(&pipeline), encoded);
+
+        if neutral {
+            // A bright edge plus scanner sharpening produces signed AP1
+            // samples and over-white highlights in the same float render.
+            params.io.input_color_space = "ACEScg".into();
+            params.io.output_color_space = "ACEScg".into();
+            params.io.output_cctf_encoding = false;
+            params.io.output_unclamped_linear = true;
+            params.scanner.unsharp_mask = [1.0, 2.0];
+            assert!(pipeline.refresh_in_place(params));
+            let (cpu, whole) = render(&pipeline);
+            let tiled = render_tiled(&pipeline);
+            for (label, samples) in [
+                ("CPU", cpu),
+                ("Vulkan whole", whole),
+                ("Vulkan tiled", tiled),
+            ] {
+                stats(&format!("extended ACEScg {label}"), &samples);
+                assert!(samples.iter().any(|v| *v < 0.0));
+                assert!(samples.iter().any(|v| *v > 1.0));
+            }
+        }
     }
 }
 
@@ -329,8 +503,8 @@ fn step2_tiled_f32() {
             assert_eq!(execution.output_tiles, 54);
             assert_eq!(execution.core_side, 127);
             assert_eq!(execution.internal_cpu_density_readback_bytes, 0);
-            // Highlight boost reduces one f32 peak per tile before development.
-            assert_eq!(execution.internal_cpu_readback_bytes, execution.output_tiles * 4);
+            // Highlight boost reduces tile peaks on the GPU before development.
+            assert_eq!(execution.internal_cpu_readback_bytes, 0);
             let whole_samples = values(&whole);
             let tiled_samples = values(&tiled);
             let packed_samples: Vec<_> = packed.data.into_iter().map(|code| f32::from(code) / 65535.0).collect();
@@ -433,7 +607,11 @@ fn step3_export_boundary_cam16ucs() {
     let gpu = gpu();
     let (mut pipeline, photo) = scan_fixture(-0.9, false);
     let mut sources = Vec::new();
-    for source in [RgbColorSpace::Srgb, RgbColorSpace::Aces2065] {
+    for source in [
+        RgbColorSpace::Srgb,
+        RgbColorSpace::Aces2065,
+        RgbColorSpace::AcesCg,
+    ] {
         scan_output(&mut pipeline, source, true, false);
         sources.push((
             source,
@@ -556,5 +734,36 @@ fn step3_export_boundary_cam16ucs() {
     assert!(matches!(
         Cam16UcsExport::new(RgbColorSpace::Srgb, RgbColorSpace::Aces2065),
         Err(Cam16UcsExportError::UnsupportedTarget)
+    ));
+}
+
+#[test]
+fn cam16ucs_accepts_extended_acescg_as_a_source_only() {
+    let ap1 = [
+        0.18, 0.18, 0.18, 1.4, 0.7, -0.02, -0.01, 0.2, 0.1, 0.1, 0.05, 1.7,
+    ];
+    let mut ap0 = ImageBuf::from_data(4, 1, ap1.map(from_f32).to_vec());
+    convert_rgb(&mut ap0, AP1_TO_AP0);
+    for target in [
+        RgbColorSpace::Srgb,
+        RgbColorSpace::DisplayP3,
+        RgbColorSpace::AdobeRgb,
+    ] {
+        let mut native = ap1;
+        let mut reference = values(&ap0);
+        Cam16UcsExport::new(RgbColorSpace::AcesCg, target)
+            .unwrap()
+            .compress_in_place(&mut native)
+            .unwrap();
+        Cam16UcsExport::new(RgbColorSpace::Aces2065, target)
+            .unwrap()
+            .compress_in_place(&mut reference)
+            .unwrap();
+        assert!(native.iter().all(|v| (0.0..=1.0).contains(v)));
+        assert!(max_diff(&native, &reference) < 1e-5, "{target:?}");
+    }
+    assert!(matches!(
+        Cam16UcsExport::new(RgbColorSpace::Srgb, RgbColorSpace::AcesCg),
+        Err(Cam16UcsExportError::UnsupportedAcesCgTarget)
     ));
 }

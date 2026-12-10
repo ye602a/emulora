@@ -299,7 +299,7 @@ impl OutputGamutCompress {
             }
         };
         let Some(output) = RgbColorSpace::from_name(output_color_space)
-            .filter(|space| *space != RgbColorSpace::Aces2065)
+            .filter(|space| !space.is_linear_working_space())
         else {
             tracing::error!(
                 output = output_color_space,
@@ -438,8 +438,8 @@ impl OutputGamutCompress {
 }
 
 /// Reusable export transform from linear source RGB to bounded linear target
-/// RGB. Accepts extended samples in sRGB, AP0 (ACES2065-1), or other supported
-/// primaries, adapting the source white to D65 in XYZ before CAM16-UCS.
+/// RGB. Accepts extended samples in sRGB, ACES2065-1, ACEScg, or other
+/// supported primaries, adapting the source white to D65 before CAM16-UCS.
 ///
 /// Uses the same viewing conditions, target-gamut table, chroma knee and
 /// lightness roll-off as Emulora's default in-develop CAM16-UCS. Apply it after
@@ -454,6 +454,8 @@ pub struct Cam16UcsExport {
 pub enum Cam16UcsExportError {
     #[error("ACES2065-1 is a working space, not a supported CAM16-UCS export gamut")]
     UnsupportedTarget,
+    #[error("ACEScg is a working space, not a supported CAM16-UCS export gamut")]
+    UnsupportedAcesCgTarget,
     #[error("the export buffer must contain interleaved RGB triplets")]
     InvalidRgbLength,
     #[error("the linear export buffer contains a non-finite sample")]
@@ -464,8 +466,12 @@ impl Cam16UcsExport {
     /// Prepare the transform and reuse the cached gamut table for the target.
     /// sRGB, Display P3 and Adobe RGB are supported display targets.
     pub fn new(source: RgbColorSpace, target: RgbColorSpace) -> Result<Self, Cam16UcsExportError> {
-        if target == RgbColorSpace::Aces2065 {
-            return Err(Cam16UcsExportError::UnsupportedTarget);
+        if target.is_linear_working_space() {
+            return Err(if target == RgbColorSpace::AcesCg {
+                Cam16UcsExportError::UnsupportedAcesCgTarget
+            } else {
+                Cam16UcsExportError::UnsupportedTarget
+            });
         }
         Ok(Self {
             source_to_xyz: source.d65_matrices().0,

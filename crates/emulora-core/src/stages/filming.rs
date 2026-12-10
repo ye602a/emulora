@@ -601,6 +601,7 @@ pub fn input_colorspace_to_xyz(name: &str) -> [[f32; 3]; 3] {
         "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ,
         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ,
         "ACES2065-1" => colorspace::ACES_TO_XYZ,
+        "ACEScg" | "AP1" => colorspace::ACESCG_TO_XYZ,
         _ => colorspace::PROPHOTO_TO_XYZ,
     }
 }
@@ -613,6 +614,34 @@ pub(crate) fn select_illuminant(name: &str) -> &'static [f32] {
 mod tests {
     use super::*;
     use emulora_math::precision::from_f64;
+
+    #[test]
+    fn acescg_metering_uses_ap1_luminance() {
+        let ap1_to_ap0 = colorspace::mat3_product_f64(
+            colorspace::XYZ_TO_ACES_F64,
+            colorspace::ACESCG_TO_XYZ_F64,
+        )
+        .map(|row| row.map(|value| value as f32));
+        for name in ["ACEScg", "AP1"] {
+            let ap1 = input_colorspace_to_xyz(name);
+            assert_eq!(ap1, colorspace::ACESCG_TO_XYZ);
+            for sample in [
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.2, 0.6, 0.9],
+            ] {
+                let direct = colorspace::mat3_mul(&ap1, sample);
+                let via_ap0 = colorspace::mat3_mul(
+                    &input_colorspace_to_xyz("ACES2065-1"),
+                    colorspace::mat3_mul(&ap1_to_ap0, sample),
+                );
+                for (value, reference) in direct.into_iter().zip(via_ap0) {
+                    assert!((value - reference).abs() < 2e-7, "{name}, {sample:?}");
+                }
+            }
+        }
+    }
 
     /// Deterministic synthetic image, mirrored bit-for-bit in the Python
     /// reference: a 300×200 gradient where each channel is

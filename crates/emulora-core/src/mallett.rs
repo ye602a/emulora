@@ -541,6 +541,25 @@ const M_CS_ACES2065_1: [[f64; 3]; 3] = [
     ],
 ];
 
+// XYZ_TO_SRGB_F64 · CAT02(ACES white → D65) · ACESCG_TO_XYZ_F64.
+const M_CS_ACESCG: [[f64; 3]; 3] = [
+    [
+        1.7048873310495014,
+        -0.6241572744790252,
+        -0.08088677389570419,
+    ],
+    [
+        -0.129520935348888,
+        1.1383993260400762,
+        -0.008779241755017894,
+    ],
+    [
+        -0.024127059936901778,
+        -0.12462061228639046,
+        1.1488221099132618,
+    ],
+];
+
 /// Input colour space → linear sRGB (colour's `RGB_to_RGB` with CAT02). The
 /// space names and the ProPhoto default mirror `colorspace_to_xyz_f64`.
 pub fn input_cs_to_srgb(color_space: &str) -> [[f64; 3]; 3] {
@@ -556,6 +575,7 @@ pub fn input_cs_to_srgb(color_space: &str) -> [[f64; 3]; 3] {
         ),
         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => M_CS_REC2020,
         "ACES2065-1" => M_CS_ACES2065_1,
+        "ACEScg" | "AP1" => M_CS_ACESCG,
         _ => M_CS_PROPHOTO,
     }
 }
@@ -601,6 +621,30 @@ mod parity_tests {
                 out
             })
             .collect()
+    }
+
+    #[test]
+    fn acescg_to_linear_srgb_matches_cat02_and_ap0() {
+        use emulora_math::colorspace::*;
+
+        let adapt = chromatic_adaptation_matrix_f64(
+            xy_to_xyz_f64(0.32168, 0.33767),
+            xy_to_xyz_f64(0.3127, 0.329),
+        );
+        let direct = matmul3(XYZ_TO_SRGB_F64, matmul3(adapt, ACESCG_TO_XYZ_F64));
+        let ap1_to_ap0 = [
+            [0.6954522414, 0.1406786965, 0.1638690622],
+            [0.0447945634, 0.8596711185, 0.0955343182],
+            [-0.0055258826, 0.0040252103, 1.0015006723],
+        ];
+        let via_ap0 = matmul3(input_cs_to_srgb("ACES2065-1"), ap1_to_ap0);
+        assert_eq!(input_cs_to_srgb("AP1"), M_CS_ACESCG);
+        for (i, row) in input_cs_to_srgb("ACEScg").iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
+                assert!((value - direct[i][j]).abs() < 1e-12);
+                assert!((value - via_ap0[i][j]).abs() < 1e-9);
+            }
+        }
     }
 
     /// Mallett2019 RGB→raw regression guard. Cross-checked against upstream

@@ -40,6 +40,10 @@ fn spectral_refresh_matches_fresh_print_and_rejects_stale_calibration() {
         ("sRGB", "typo", false, "off"),
         ("sRGB", "ACES2065-1", true, "off"),
         ("sRGB", "ACES2065-1", false, "cam16ucs"),
+        ("sRGB", "ACEScg", true, "off"),
+        ("sRGB", "AP1", true, "off"),
+        ("sRGB", "ACEScg", false, "cam16ucs"),
+        ("sRGB", "AP1", false, "cam16ucs"),
         ("sRGB", "sRGB", true, "unimplemented"),
     ] {
         let mut invalid = p.clone();

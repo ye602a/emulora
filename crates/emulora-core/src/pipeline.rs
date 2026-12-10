@@ -72,19 +72,14 @@ fn validate_spectral_recipe(params: &RuntimeParams) -> Result<(), String> {
     if !(0.0..=1.0).contains(&params.print_render.bleach_bypass) {
         return Err("print_render.bleach_bypass must be in [0, 1]".into());
     }
-    for (direction, space) in [
-        ("input", params.io.input_color_space.as_str()),
-        ("output", params.io.output_color_space.as_str()),
-    ] {
-        if emulora_math::colorspace::RgbColorSpace::from_name(space).is_none() {
-            return Err(format!(
-                "unsupported spectral {direction} primaries: {space}"
-            ));
-        }
-    }
-    if params.io.output_cctf_encoding && params.io.output_color_space == "ACES2065-1" {
-        return Err(emulora_gpu::OutputRequestError::LinearOnlyOutput.to_string());
-    }
+    let parse_space = |direction, space: &str| {
+        emulora_math::colorspace::RgbColorSpace::from_name(space)
+            .ok_or_else(|| format!("unsupported spectral {direction} primaries: {space}"))
+    };
+    parse_space("input", &params.io.input_color_space)?;
+    let output = parse_space("output", &params.io.output_color_space)?;
+    emulora_gpu::OutputRequestError::check_color_output(output, params.io.output_cctf_encoding)
+        .map_err(|err| err.to_string())?;
     if params.io.input_cctf_decoding {
         return Err(
             "spectral input must be linear (decode the input transfer function before rendering)"

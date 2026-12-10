@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use emulora_math::{
-    colorspace::{RgbColorSpace, chromatic_adaptation_matrix_bradford_f64},
+    colorspace::{RgbColorSpace, chromatic_adaptation_matrix_bradford_f64, mat3_product_f64},
     precision::{REC2020_ALPHA, REC2020_BETA, TransferFunction, from_f32, to_f32},
     spectral::colorspace_white_xyz_f64,
 };
@@ -17,14 +17,17 @@ impl PhotoColor {
     pub fn output(space: &str, encode: bool) -> Result<Self> {
         let space = RgbColorSpace::from_name(space)
             .ok_or_else(|| anyhow::anyhow!("unsupported output RGB color space: {space}"))?;
+        if encode && space.is_linear_working_space() {
+            bail!(
+                "{} output is linear and cannot enable CCTF encoding",
+                space.name()
+            );
+        }
         let transfer = if encode {
             space.transfer()
         } else {
             TransferFunction::Linear
         };
-        if encode && transfer == TransferFunction::Linear {
-            bail!("ACES2065-1 output is linear and cannot enable CCTF encoding");
-        }
         Ok(Self { space, transfer })
     }
 
@@ -95,6 +98,27 @@ fn reference_profile(space: RgbColorSpace) -> ColorProfile {
         RgbColorSpace::ProPhotoRgb => ColorProfile::new_pro_photo_rgb(),
         RgbColorSpace::Rec2020 => ColorProfile::new_bt2020(),
         RgbColorSpace::Aces2065 => ColorProfile::new_aces_aces_2065_1_linear(),
+        RgbColorSpace::AcesCg => {
+            let mut profile = ColorProfile::new_aces_cg_linear();
+            // The template uses a 6000 K illuminant. Use the ACES white
+            // chromaticity for the PCS colorants as well as the chad tag.
+            let d50 = profile.white_point;
+            let adapt = chromatic_adaptation_matrix_bradford_f64(
+                colorspace_white_xyz_f64(space.name()),
+                [d50.x, d50.y, d50.z],
+            );
+            let colorants = mat3_product_f64(adapt, space.rgb_to_xyz());
+            [
+                profile.red_colorant,
+                profile.green_colorant,
+                profile.blue_colorant,
+            ] = std::array::from_fn(|col| Xyzd {
+                x: colorants[0][col],
+                y: colorants[1][col],
+                z: colorants[2][col],
+            });
+            profile
+        }
     }
 }
 

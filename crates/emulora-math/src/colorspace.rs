@@ -47,6 +47,18 @@ pub const ACES_TO_XYZ_F64: [[f64; 3]; 3] = [
     [0.0, 0.0, 1.0088251844],
 ];
 
+/// ACEScg (AP1) → CIE XYZ, derived from the ACES S-2014-004
+/// primaries and ACES white xy = (0.32168, 0.33767).
+pub const ACESCG_TO_XYZ_F64: [[f64; 3]; 3] = [
+    [0.6624541811085054, 0.1340042064564331, 0.1561876870049078],
+    [0.27222871678091454, 0.6740817658111484, 0.05368951740793705],
+    [
+        -0.005574649490394155,
+        0.0040607335289828215,
+        1.0103391003129971,
+    ],
+];
+
 /// f64 XYZ → RGB matrices (inverses of the *_TO_XYZ_F64 matrices),
 /// matching colour-science exactly. colour-science stores the sRGB
 /// matrix at the IEC 61966-2-1 standard 4-decimal precision — using
@@ -89,6 +101,25 @@ pub const XYZ_TO_ACES_F64: [[f64; 3]; 3] = [
     [0.0, 0.0, 0.9912520182],
 ];
 
+/// CIE XYZ at the ACES white point → ACEScg (AP1).
+pub const XYZ_TO_ACESCG_F64: [[f64; 3]; 3] = [
+    [1.6410233796943254, -0.3248032941847899, -0.2364246952376122],
+    [-0.6636628587229829, 1.615331591657338, 0.01675634768553013],
+    [
+        0.011721894328375445,
+        -0.008284441996237417,
+        0.9883948585390215,
+    ],
+];
+
+// TRA2 in ACES S-2014-004, rounded as published.
+#[cfg(test)]
+pub(crate) const AP1_TO_AP0_REFERENCE: [[f64; 3]; 3] = [
+    [0.6954522414, 0.1406786965, 0.1638690622],
+    [0.0447945634, 0.8596711185, 0.0955343182],
+    [-0.0055258826, 0.0040252103, 1.0015006723],
+];
+
 /// Display P3 (D65), W3C CSS Color 4 §10.2 and sample conversion code.
 pub const DISPLAY_P3_TO_XYZ_F64: [[f64; 3]; 3] = [
     [0.4865709486482162, 0.265667693169093, 0.1982172852343625],
@@ -118,6 +149,8 @@ pub const DISPLAY_P3_TO_XYZ: [[f32; 3]; 3] = matrix_f32(DISPLAY_P3_TO_XYZ_F64);
 pub const XYZ_TO_DISPLAY_P3: [[f32; 3]; 3] = matrix_f32(XYZ_TO_DISPLAY_P3_F64);
 pub const ADOBE_RGB_TO_XYZ: [[f32; 3]; 3] = matrix_f32(ADOBE_RGB_TO_XYZ_F64);
 pub const XYZ_TO_ADOBE_RGB: [[f32; 3]; 3] = matrix_f32(XYZ_TO_ADOBE_RGB_F64);
+pub const ACESCG_TO_XYZ: [[f32; 3]; 3] = matrix_f32(ACESCG_TO_XYZ_F64);
+pub const XYZ_TO_ACESCG: [[f32; 3]; 3] = matrix_f32(XYZ_TO_ACESCG_F64);
 
 const fn matrix_f32(matrix: [[f64; 3]; 3]) -> [[f32; 3]; 3] {
     let mut result = [[0.0; 3]; 3];
@@ -142,16 +175,18 @@ pub enum RgbColorSpace {
     ProPhotoRgb,
     Rec2020,
     Aces2065,
+    AcesCg,
 }
 
 impl RgbColorSpace {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Srgb,
         Self::DisplayP3,
         Self::AdobeRgb,
         Self::ProPhotoRgb,
         Self::Rec2020,
         Self::Aces2065,
+        Self::AcesCg,
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -162,6 +197,7 @@ impl RgbColorSpace {
             "ProPhoto RGB" => Some(Self::ProPhotoRgb),
             "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => Some(Self::Rec2020),
             "ACES2065-1" => Some(Self::Aces2065),
+            "ACEScg" | "AP1" => Some(Self::AcesCg),
             _ => None,
         }
     }
@@ -174,7 +210,12 @@ impl RgbColorSpace {
             Self::ProPhotoRgb => "ProPhoto RGB",
             Self::Rec2020 => "Rec. 2020",
             Self::Aces2065 => "ACES2065-1",
+            Self::AcesCg => "ACEScg",
         }
+    }
+
+    pub const fn is_linear_working_space(self) -> bool {
+        matches!(self, Self::Aces2065 | Self::AcesCg)
     }
 
     pub const fn transfer(self) -> crate::precision::TransferFunction {
@@ -184,7 +225,7 @@ impl RgbColorSpace {
             Self::AdobeRgb => Transfer::AdobeRgb,
             Self::ProPhotoRgb => Transfer::ProPhotoRgb,
             Self::Rec2020 => Transfer::Rec2020,
-            Self::Aces2065 => Transfer::Linear,
+            Self::Aces2065 | Self::AcesCg => Transfer::Linear,
         }
     }
 
@@ -196,6 +237,7 @@ impl RgbColorSpace {
             Self::ProPhotoRgb => PROPHOTO_TO_XYZ_F64,
             Self::Rec2020 => REC2020_TO_XYZ_F64,
             Self::Aces2065 => ACES_TO_XYZ_F64,
+            Self::AcesCg => ACESCG_TO_XYZ_F64,
         }
     }
 
@@ -207,6 +249,7 @@ impl RgbColorSpace {
             Self::ProPhotoRgb => XYZ_TO_PROPHOTO_F64,
             Self::Rec2020 => XYZ_TO_REC2020_F64,
             Self::Aces2065 => XYZ_TO_ACES_F64,
+            Self::AcesCg => XYZ_TO_ACESCG_F64,
         }
     }
 
@@ -216,7 +259,7 @@ impl RgbColorSpace {
         let xyz_to_rgb = self.xyz_to_rgb();
         let native = match self {
             Self::ProPhotoRgb => xy_to_xyz_f64(0.3457, 0.3585),
-            Self::Aces2065 => xy_to_xyz_f64(0.32168, 0.33767),
+            Self::Aces2065 | Self::AcesCg => xy_to_xyz_f64(0.32168, 0.33767),
             _ => return (rgb_to_xyz, xyz_to_rgb),
         };
         let d65 = xy_to_xyz_f64(0.3127, 0.329);
@@ -527,6 +570,44 @@ mod tests {
     use super::*;
     use crate::precision::{from_f64, srgb_decode, srgb_encode};
 
+    #[test]
+    fn acescg_matrices_match_the_aces_primaries_white_and_ap0_transform() {
+        let forward = ACESCG_TO_XYZ_F64;
+        let inverse = XYZ_TO_ACESCG_F64;
+        for product in [
+            mat3_product_f64(forward, inverse),
+            mat3_product_f64(inverse, forward),
+        ] {
+            for (i, row) in product.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    assert!((value - expected).abs() < 1e-12);
+                }
+            }
+        }
+        let via_ap0 = mat3_product_f64(ACES_TO_XYZ_F64, AP1_TO_AP0_REFERENCE);
+        let white = xy_to_xyz_f64(0.32168, 0.33767);
+        for (i, row) in forward.iter().enumerate() {
+            assert!((row.iter().sum::<f64>() - white[i]).abs() < 1e-15);
+            for (j, value) in row.iter().enumerate() {
+                assert!((value - via_ap0[i][j]).abs() < 1e-9);
+            }
+        }
+        for (col, (x, y)) in [(0.713, 0.293), (0.165, 0.830), (0.128, 0.044)]
+            .into_iter()
+            .enumerate()
+        {
+            let sum: f64 = forward.iter().map(|row| row[col]).sum();
+            assert!((forward[0][col] / sum - x).abs() < 1e-15);
+            assert!((forward[1][col] / sum - y).abs() < 1e-15);
+        }
+        let space = RgbColorSpace::AcesCg;
+        assert_eq!(RgbColorSpace::from_name(space.name()), Some(space));
+        assert_eq!(RgbColorSpace::from_name("AP1"), Some(space));
+        assert!(space.is_linear_working_space());
+        assert_eq!(space.transfer(), crate::precision::TransferFunction::Linear);
+    }
+
     /// CAT16 adaptation matches colour-science's
     /// `matrix_chromatic_adaptation_VonKries(transform="CAT16")` for the
     /// ProPhoto-white → D55 case used by the input projection.
@@ -616,6 +697,7 @@ mod tests {
             ),
             (RgbColorSpace::AdobeRgb, ADOBE_RGB_TO_XYZ, XYZ_TO_ADOBE_RGB),
             (RgbColorSpace::ProPhotoRgb, PROPHOTO_TO_XYZ, XYZ_TO_PROPHOTO),
+            (RgbColorSpace::AcesCg, ACESCG_TO_XYZ, XYZ_TO_ACESCG),
         ] {
             let mul64 = |matrix: [[f64; 3]; 3], rgb: [f64; 3]| {
                 matrix.map(|row| row.into_iter().zip(rgb).map(|(a, b)| a * b).sum::<f64>())

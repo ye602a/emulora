@@ -702,7 +702,7 @@ pub fn colorspace_white_xyz(name: &str) -> [f32; 3] {
         // Rec.2020: whitepoint = D65 xy = (0.3127, 0.329)
         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::xy_to_xyz(0.3127, 0.329),
         // ACES: whitepoint xy = (0.32168, 0.33767)
-        "ACES2065-1" => colorspace::xy_to_xyz(0.32168, 0.33767),
+        "ACES2065-1" | "ACEScg" | "AP1" => colorspace::xy_to_xyz(0.32168, 0.33767),
         _ => colorspace::xy_to_xyz(0.3457, 0.3585), // ProPhoto default
     }
 }
@@ -715,7 +715,7 @@ pub fn colorspace_white_xyz_f64(name: &str) -> [f64; 3] {
         }
         "ProPhoto RGB" => colorspace::xy_to_xyz_f64(0.3457, 0.3585),
         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::xy_to_xyz_f64(0.3127, 0.329),
-        "ACES2065-1" => colorspace::xy_to_xyz_f64(0.32168, 0.33767),
+        "ACES2065-1" | "ACEScg" | "AP1" => colorspace::xy_to_xyz_f64(0.32168, 0.33767),
         _ => colorspace::xy_to_xyz_f64(0.3457, 0.3585),
     }
 }
@@ -729,6 +729,7 @@ pub fn colorspace_to_xyz(name: &str) -> [[f32; 3]; 3] {
         "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ,
         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ,
         "ACES2065-1" => colorspace::ACES_TO_XYZ,
+        "ACEScg" | "AP1" => colorspace::ACESCG_TO_XYZ,
         _ => colorspace::PROPHOTO_TO_XYZ,
     }
 }
@@ -1056,6 +1057,32 @@ pub fn hanatos2025_rgb_to_raw_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acescg_spectral_input_matches_ap0_with_both_adaptations() {
+        for name in ["ACEScg", "AP1"] {
+            assert_eq!(
+                colorspace_white_xyz(name),
+                colorspace_white_xyz("ACES2065-1")
+            );
+            assert_eq!(
+                colorspace_white_xyz_f64(name),
+                colorspace_white_xyz_f64("ACES2065-1")
+            );
+            assert_eq!(colorspace_to_xyz(name), colorspace::ACESCG_TO_XYZ);
+
+            for cat16 in [false, true] {
+                let native = build_rgb_to_adapted_xyz(name, &ILLUMINANT_D55, cat16);
+                let via_ap0 = colorspace::mat3_product_f64(
+                    build_rgb_to_adapted_xyz("ACES2065-1", &ILLUMINANT_D55, cat16),
+                    colorspace::AP1_TO_AP0_REFERENCE,
+                );
+                for (native, reference) in native.iter().flatten().zip(via_ap0.iter().flatten()) {
+                    assert!((native - reference).abs() < 1e-9);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_tc_xy_roundtrip() {

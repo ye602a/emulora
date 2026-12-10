@@ -75,18 +75,26 @@ pub enum OutputRequestError {
     InvalidExposureWeight { layer: usize },
     #[error("ACES2065-1 output is linear and cannot enable CCTF encoding")]
     LinearOnlyOutput,
+    #[error("ACEScg output is linear and cannot enable CCTF encoding")]
+    LinearOnlyAcesCgOutput,
     #[error(transparent)]
     Render(#[from] OutputError),
 }
 
 impl OutputRequestError {
-    /// ACES2065-1 represents scene-linear AP0 samples.
+    /// ACES working spaces are scene-linear.
     pub fn check_color_output(
         space: emulora_math::colorspace::RgbColorSpace,
         encoded: bool,
     ) -> Result<(), Self> {
-        if encoded && space == emulora_math::colorspace::RgbColorSpace::Aces2065 {
-            return Err(Self::LinearOnlyOutput);
+        if encoded && space.is_linear_working_space() {
+            return Err(
+                if space == emulora_math::colorspace::RgbColorSpace::AcesCg {
+                    Self::LinearOnlyAcesCgOutput
+                } else {
+                    Self::LinearOnlyOutput
+                },
+            );
         }
         Ok(())
     }

@@ -1540,6 +1540,8 @@ impl App {
         egui::CollapsingHeader::new("Color management")
             .default_open(false)
             .show(ui, |ui| {
+                let working_output = RgbColorSpace::from_name(&self.params.io.output_color_space)
+                    .is_some_and(RgbColorSpace::is_linear_working_space);
                 let algo = &mut self.params.io.output_gamut_compress.algorithm;
                 let mut changed = false;
                 // Only the ported modes are offered; cam16ucs is upstream's
@@ -1548,7 +1550,12 @@ impl App {
                 egui::ComboBox::from_label("Gamut compression")
                     .selected_text(algo.clone())
                     .show_ui(ui, |ui| {
-                        for opt in ["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"] {
+                        let choices: &[_] = if working_output {
+                            &["off", "aces_rgc"]
+                        } else {
+                            &["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"]
+                        };
+                        for &opt in choices {
                             changed |= ui.selectable_value(algo, opt.to_string(), opt).changed();
                         }
                     });
@@ -1693,18 +1700,33 @@ impl App {
                     .show_ui(ui, |ui| {
                         for space in RgbColorSpace::ALL {
                             if space != RgbColorSpace::Aces2065 {
-                                changed |= ui
+                                let selected = ui
                                     .selectable_value(
                                         &mut io.output_color_space,
                                         space.name().into(),
                                         space.name(),
                                     )
                                     .changed();
+                                if selected && space.is_linear_working_space() {
+                                    io.output_cctf_encoding = false;
+                                    if !matches!(
+                                        io.output_gamut_compress.algorithm.as_str(),
+                                        "off" | "aces_rgc"
+                                    ) {
+                                        io.output_gamut_compress.algorithm = "off".into();
+                                    }
+                                }
+                                changed |= selected;
                             }
                         }
                     });
+                let working_output = RgbColorSpace::from_name(&io.output_color_space)
+                    .is_some_and(RgbColorSpace::is_linear_working_space);
                 changed |= ui
-                    .checkbox(&mut io.output_cctf_encoding, "Encode output transfer")
+                    .add_enabled(
+                        !working_output,
+                        egui::Checkbox::new(&mut io.output_cctf_encoding, "Encode output transfer"),
+                    )
                     .changed();
                 if changed {
                     self.dirty = true;
