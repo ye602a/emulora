@@ -26,7 +26,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out Emulora
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -57,10 +57,10 @@ jobs:
           from pathlib import Path
           packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
           versions = lambda name: sorted(p["version"] for p in packages if p["name"] == name)
-          assert versions("wgpu") == ["30.0.1"], f"wgpu versions: {versions('wgpu')}"
-          assert versions("eframe") == ["0.37.0"], f"eframe versions: {versions('eframe')}"
-          assert versions("egui") == ["0.37.0"], f"egui versions: {versions('egui')}"
-          assert versions("egui-wgpu") == ["0.37.0"], f"egui-wgpu versions: {versions('egui-wgpu')}"
+          assert versions("wgpu") == ["30.0.2"], f"wgpu versions: {versions('wgpu')}"
+          assert versions("eframe") == ["0.38.0"], f"eframe versions: {versions('eframe')}"
+          assert versions("egui") == ["0.38.0"], f"egui versions: {versions('egui')}"
+          assert versions("egui-wgpu") == ["0.38.0"], f"egui-wgpu versions: {versions('egui-wgpu')}"
           '@ | python -
 
 
@@ -108,7 +108,7 @@ jobs:
       WGPU_BACKEND: vulkan
       LIBGL_ALWAYS_SOFTWARE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
       - uses: dtolnay/rust-toolchain@stable
 

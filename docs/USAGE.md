@@ -159,10 +159,8 @@ emulora process photo.png --film kodak_tri_x_400 \
     --params recipes/spektralab/trix400-grain-r1.json -o trix-print.png
 ```
 
-R1 fitted these areas to published granularity values measured with a 48 µm
-aperture. HP5 Plus uses the default `0.200` µm² pending physical readings.
-The [R1 report](research/PAPER_CHEM_AND_BW_GRAIN_SPIKE.md) records the
-development processes and what the measurements cover.
+These grain areas are fitted to published granularity values measured with a
+48 µm aperture. HP5 Plus uses the default `0.200` µm² pending physical readings.
 
 ### Hue from negative
 
@@ -247,15 +245,6 @@ cargo run --locked -p emulora-core --example host_gpu_contract
 Keep the engine revision, resource identity and output route together when
 integrating it into an application. See [validation](maintenance/VALIDATION.md)
 for what has been tested and what requires application-specific acceptance.
-
-## Archived research
-
-- [R1 — print chemistry and silver-grain calibration](research/PAPER_CHEM_AND_BW_GRAIN_SPIKE.md)
-- [R2 — tiled GPU rendering RFC](research/TILED_GPU_RFC.md)
-- [R3 — Metal grain IIR study](research/METAL_GRAIN_IIR_SPIKE.md)
-
-The reports retain their original references to the FPW source tree and the
-local study files used during the experiments.
 
 ## Arctic beta04
 
