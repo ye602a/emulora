@@ -427,14 +427,15 @@ pub(crate) enum NegativeLookup<T> {
     Miss(NegativePublication),
 }
 
-/// One retained immutable snapshot, with no assumption of a serialized host.
+/// Retained immutable snapshots in LRU-to-MRU order.
 /// Protected by the owning backend's mutex. GPU waits must happen outside it.
 pub(crate) struct NegativeCache<T> {
     enabled: bool,
     max_bytes: u64,
     generation: u64,
     latest_ticket: u64,
-    entry: Option<Entry<T>>,
+    entries: Vec<Entry<T>>,
+    max_entries: usize,
     stats: NegativeCacheStats,
 }
 
@@ -445,7 +446,8 @@ impl<T> Default for NegativeCache<T> {
             max_bytes: 384 * 1024 * 1024,
             generation: 0,
             latest_ticket: 0,
-            entry: None,
+            entries: Vec::new(),
+            max_entries: 1,
             stats: NegativeCacheStats::default(),
         }
     }
@@ -458,7 +460,7 @@ impl<T: Clone> NegativeCache<T> {
         }
         self.enabled = enabled;
         if !enabled {
-            self.entry = None;
+            self.entries.clear();
         }
     }
 
@@ -467,18 +469,35 @@ impl<T: Clone> NegativeCache<T> {
             self.invalidate_pending();
         }
         self.max_bytes = max_bytes;
-        if self
-            .entry
-            .as_ref()
-            .is_some_and(|entry| entry.bytes > max_bytes)
-        {
-            self.entry = None;
+        self.trim(self.max_entries, max_bytes);
+    }
+
+    pub(crate) fn set_slots(&mut self, max_entries: usize) {
+        let max_entries = max_entries.max(1);
+        if self.max_entries != max_entries {
+            self.invalidate_pending();
+            self.max_entries = max_entries;
+            self.trim(max_entries, self.max_bytes);
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.invalidate_pending();
-        self.entry = None;
+        self.entries.clear();
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.entries.iter().map(|entry| entry.bytes).sum()
+    }
+
+    fn trim(&mut self, max_entries: usize, max_bytes: u64) {
+        let mut bytes = self.resident_bytes();
+        let mut evict = 0;
+        while self.entries.len() - evict > max_entries || bytes > max_bytes {
+            bytes -= self.entries[evict].bytes;
+            evict += 1;
+        }
+        self.entries.drain(..evict);
     }
 
     fn invalidate_pending(&mut self) {
@@ -488,7 +507,7 @@ impl<T: Clone> NegativeCache<T> {
 
     pub(crate) fn stats(&self) -> NegativeCacheStats {
         NegativeCacheStats {
-            resident_bytes: self.entry.as_ref().map_or(0, |entry| entry.bytes),
+            resident_bytes: self.resident_bytes(),
             ..self.stats
         }
     }
@@ -520,13 +539,17 @@ impl<T: Clone> NegativeCache<T> {
         &mut self,
         key: Option<K>,
         required_bytes: u64,
-        matches: impl FnOnce(&NegativeKey, &K) -> bool,
+        matches: impl Fn(&NegativeKey, &K) -> bool,
         into_owned: impl FnOnce(K) -> NegativeKey,
     ) -> NegativeLookup<T> {
         if required_bytes == 0 || required_bytes > self.max_bytes {
             // A geometry/budget bypass must also prevent an older in-flight
             // request from silently repopulating the previous residency.
-            self.clear();
+            if self.max_entries == 1 || required_bytes > self.max_bytes {
+                self.clear();
+            } else {
+                self.invalidate_pending();
+            }
             self.stats.bypasses = self.stats.bypasses.saturating_add(1);
             return NegativeLookup::Bypass;
         }
@@ -541,14 +564,20 @@ impl<T: Clone> NegativeCache<T> {
                 self.latest_ticket = 1;
             }
         }
-        if let Some(entry) = self.entry.as_ref()
-            && entry.bytes == required_bytes
-            && matches(&entry.key, &key)
+        if let Some(index) = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.bytes == required_bytes && matches(&entry.key, &key))
         {
+            let entry = self.entries.remove(index);
+            let value = entry.value.clone();
+            self.entries.push(entry);
             self.stats.hits = self.stats.hits.saturating_add(1);
-            return NegativeLookup::Hit(entry.value.clone());
+            return NegativeLookup::Hit(value);
         }
-        self.entry = None;
+        if self.max_entries == 1 {
+            self.entries.clear();
+        }
         self.stats.misses = self.stats.misses.saturating_add(1);
         NegativeLookup::Miss(NegativePublication {
             key: into_owned(key),
@@ -577,7 +606,8 @@ impl<T: Clone> NegativeCache<T> {
         {
             return false;
         }
-        self.entry = Some(Entry {
+        self.trim(self.max_entries - 1, self.max_bytes - actual_bytes);
+        self.entries.push(Entry {
             key: publication.key,
             value,
             bytes: actual_bytes,
@@ -597,6 +627,82 @@ mod tests {
     const X: [f64; 2] = [-1.0, 1.0];
     const MATRIX: [[f64; 3]; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     const SOURCE: SourceIdentity = SourceIdentity(21);
+
+    #[test]
+    fn two_slots_keep_gesture_and_settled_and_evict_the_lru_on_publication() {
+        let mut cache = NegativeCache::default();
+        cache.configure(true);
+        cache.set_slots(2);
+        cache.set_budget(50);
+        let key = |value| Some(NegativeKey(vec![value]));
+        let NegativeLookup::Miss(gesture) = cache.begin(key(1), 10) else {
+            panic!("gesture must miss");
+        };
+        assert!(cache.publish(gesture, "gesture", 10));
+        let NegativeLookup::Miss(settled) = cache.begin(key(2), 30) else {
+            panic!("settled must miss");
+        };
+        assert_eq!(cache.stats().resident_bytes, 10);
+        assert!(cache.publish(settled, "settled", 30));
+        for _ in 0..3 {
+            assert!(matches!(
+                cache.begin(key(1), 10),
+                NegativeLookup::Hit("gesture")
+            ));
+            assert!(matches!(
+                cache.begin(key(2), 30),
+                NegativeLookup::Hit("settled")
+            ));
+        }
+        assert_eq!(cache.stats().resident_bytes, 40);
+        assert!(matches!(
+            cache.begin(key(1), 10),
+            NegativeLookup::Hit("gesture")
+        ));
+        let NegativeLookup::Miss(other) = cache.begin(key(3), 30) else {
+            panic!("third snapshot must miss");
+        };
+        assert_eq!(cache.stats().resident_bytes, 40);
+        assert!(cache.publish(other, "other", 30));
+        assert!(matches!(
+            cache.begin(key(1), 10),
+            NegativeLookup::Hit("gesture")
+        ));
+        let NegativeLookup::Miss(stale) = cache.begin(key(2), 30) else {
+            panic!("least recently used snapshot should be gone");
+        };
+        cache.clear();
+        assert_eq!(cache.stats().resident_bytes, 0);
+        assert!(!cache.publish(stale, "settled", 30));
+    }
+
+    #[test]
+    fn multiple_slots_share_a_byte_budget_and_cancel_stale_publications() {
+        let mut cache = NegativeCache::default();
+        cache.configure(true);
+        cache.set_slots(3);
+        cache.set_budget(75);
+        let key = |value| Some(NegativeKey(vec![value]));
+        for value in 1..=3 {
+            let NegativeLookup::Miss(permit) = cache.begin(key(value), 25) else {
+                panic!("new snapshot must miss");
+            };
+            assert!(cache.publish(permit, value, 25));
+        }
+        let NegativeLookup::Miss(permit) = cache.begin(key(4), 60) else {
+            panic!("new geometry must miss");
+        };
+        assert_eq!(cache.stats().resident_bytes, 75);
+        assert!(cache.publish(permit, 4, 60));
+        assert_eq!(cache.stats().resident_bytes, 60);
+        let NegativeLookup::Miss(stale) = cache.begin(key(3), 25) else {
+            panic!("all older snapshots must be evicted to fit 60 bytes");
+        };
+        assert!(matches!(cache.begin(key(4), 60), NegativeLookup::Hit(4)));
+        assert!(!cache.publish(stale, 3, 25));
+        assert!(matches!(cache.begin(key(5), 76), NegativeLookup::Bypass));
+        assert_eq!(cache.stats().resident_bytes, 0);
+    }
 
     fn fixture<'a>(image: &'a ImageBuf, lut: &'a TcLut) -> FilmChainParams<'a> {
         FilmChainParams {

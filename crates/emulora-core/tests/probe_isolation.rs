@@ -34,6 +34,7 @@ fn probe_options() -> FilmRenderOptions<'static> {
         // Deliberately supply a photo identity: isolation must override it,
         // rather than relying on a host to remember to clear this field.
         isolate_photo_caches: true,
+        interactive_lut: true,
         ..options(PHOTO)
     }
 }
@@ -42,12 +43,14 @@ fn probe_options() -> FilmRenderOptions<'static> {
 struct PhotoCaches {
     density: NegativeCacheStats,
     work_bytes: u64,
+    lut: emulora_gpu::wgpu_backend::PostNegativeLutStats,
 }
 
 fn caches(backend: &WgpuBackend) -> PhotoCaches {
     PhotoCaches {
         density: backend.negative_cache_stats(),
         work_bytes: backend.work_image_bytes(),
+        lut: backend.post_negative_lut_stats(),
     }
 }
 
@@ -159,7 +162,8 @@ fn assert_photo_hit(
         if direct_map {
             0
         } else {
-            input.pixel_count() as u64 * 24
+            // Two work planes and three reusable DIR scratch planes.
+            input.pixel_count() as u64 * 60
         }
     );
 }

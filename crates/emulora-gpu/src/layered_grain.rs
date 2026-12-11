@@ -329,7 +329,6 @@ impl LayeredGrainState {
         reason = "Explicit GPU work buffers and geometry."
     )]
     pub(super) fn new(
-        device: &wgpu::Device,
         gp: &crate::GrainGpuParams,
         width: u32,
         height: u32,
@@ -338,24 +337,19 @@ impl LayeredGrainState {
         backend: &WgpuBackend,
         reference: GrainReference,
         coordinates: Option<&wgpu::Buffer>,
-        tile: Option<&Tile<'_>>,
+        planes: &mut super::ScratchPlanes<'_, '_>,
     ) -> Self {
         let g = gp.layers.as_ref().expect("layered grain parameters");
         let plan = GrainBlurPlan::new(gp).unwrap();
-        let alloc = |slot| {
-            if let Some(tile) = tile {
-                return tile.scratch(device, slot);
-            }
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("layered_grain_scratch"),
-                size: u64::from(width) * u64::from(height) * 12,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+        let mut slot = 0;
+        let mut alloc = || {
+            let plane = planes.plane(slot);
+            slot += 1;
+            plane
         };
-        let accumulator = plan.dye.as_ref().map(|_| alloc(0));
-        let scratch = (plan.dye.is_some() || plan.micro.is_some()).then(|| alloc(1));
-        let baseline = g.output_sampling.map(|_| alloc(2));
+        let accumulator = plan.dye.as_ref().map(|_| alloc());
+        let scratch = (plan.dye.is_some() || plan.micro.is_some()).then(&mut alloc);
+        let baseline = g.output_sampling.map(|_| alloc());
         let plane = |id| match id {
             Plane::Density => a,
             Plane::Noise => b,
@@ -957,7 +951,12 @@ mod tests {
             backend,
             backend.grain_reference.unwrap_or_default(),
             None,
-            None,
+            &mut super::super::ScratchPlanes {
+                device: &backend.device,
+                tile: None,
+                image_bytes: bytes,
+                buffers: Vec::new(),
+            },
         );
         let mut first: Option<Vec<f32>> = None;
         for _ in 0..2 {

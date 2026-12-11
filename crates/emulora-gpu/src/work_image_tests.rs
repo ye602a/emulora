@@ -29,6 +29,7 @@ fn allocate_pair(backend: &WgpuBackend, image_bytes: u64) -> WorkImages {
     WorkImages {
         a: allocate("work-image-ownership-a"),
         b: allocate("work-image-ownership-b"),
+        scratch: Vec::new(),
     }
 }
 
@@ -41,7 +42,7 @@ fn acquire(backend: &WgpuBackend, image_bytes: u64) -> (WorkImages, u64) {
 }
 
 fn release(backend: &WgpuBackend, pair: WorkImages, generation: u64) {
-    backend.release_work_images(pair.a, pair.b, generation, false);
+    backend.release_work_images(pair, generation, false);
 }
 
 #[test]
@@ -205,10 +206,49 @@ fn work_images_size_change_evicts_idle_pair_and_mappable_bypasses_reuse() {
     );
     assert_eq!(backend.work_image_bytes(), 0);
     let direct = allocate_pair(&backend, large_bytes);
-    backend.release_work_images(direct.a, direct.b, generation, true);
+    backend.release_work_images(direct, generation, true);
     assert_eq!(
         backend.work_image_bytes(),
         0,
         "direct-mapped path is never retained"
     );
+}
+
+#[test]
+fn work_images_keep_the_pair_and_trim_idle_scratch_to_budget() {
+    let Some(backend) = backend() else {
+        return;
+    };
+    let bytes = 16 * 3 * 4;
+    backend.configure_work_images(true);
+    let (mut pair, generation) = acquire(&backend, bytes);
+    let mut scratch = super::ScratchPlanes {
+        device: &backend.device,
+        tile: None,
+        image_bytes: bytes,
+        buffers: Vec::new(),
+    };
+    let first = scratch.plane(0);
+    assert_eq!(scratch.buffers.len(), 1);
+    assert_eq!(scratch.plane(0), first);
+    assert_ne!(scratch.plane(2), first);
+    pair.scratch = scratch.buffers;
+    let a = pair.a.clone();
+    let b = pair.b.clone();
+    release(&backend, pair, generation);
+    assert_eq!(backend.work_image_bytes(), bytes * 5);
+
+    backend.configure_work_image_budget_bytes(bytes * 3);
+    let (mut pair, generation) = acquire(&backend, bytes);
+    assert_eq!(pair.scratch, [first]);
+    pair.scratch
+        .resize_with(3, || allocate_pair(&backend, bytes).a);
+    release(&backend, pair, generation);
+    assert_eq!(backend.work_image_bytes(), bytes * 3);
+
+    backend.configure_work_image_budget_bytes(bytes * 2);
+    let (pair, _) = acquire(&backend, bytes);
+    assert!(pair.scratch.is_empty());
+    assert_eq!(pair.a, a);
+    assert_eq!(pair.b, b);
 }

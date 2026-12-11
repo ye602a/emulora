@@ -65,10 +65,11 @@ fn verify_work_planes(multilayer: bool) {
     let oracle_resized = pipeline.process(resized.clone(), &backend);
     assert_eq!(backend.work_image_bytes(), 0, "default cache must stay off");
 
+    let pair_bytes = first.pixel_count() as u64 * 3 * 4 * 2;
+    backend.configure_work_image_budget_bytes(pair_bytes);
     backend.configure_work_images(true);
     let a = pipeline.process(first.clone(), &backend);
     assert_eq!(oracle_first.data, a.data);
-    let pair_bytes = first.pixel_count() as u64 * 3 * 4 * 2;
     assert_eq!(backend.work_image_bytes(), pair_bytes);
 
     let b = pipeline.process(other.clone(), &backend);

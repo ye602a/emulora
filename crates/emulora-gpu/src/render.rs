@@ -95,6 +95,9 @@ pub struct FilmRenderOptions<'a> {
     /// disturb its retained image resources. Compiled pipelines still share.
     /// This is request-local and does not change other concurrent invocations.
     pub isolate_photo_caches: bool,
+    /// Approximate the pointwise print/scan stage for eligible interactive
+    /// previews. Leave disabled for exports, probes and analytic references.
+    pub interactive_lut: bool,
 }
 
 impl FilmRenderOptions<'_> {

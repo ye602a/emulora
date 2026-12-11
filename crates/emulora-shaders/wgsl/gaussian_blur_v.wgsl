@@ -13,6 +13,12 @@ struct Params {
 @group(0) @binding(2) var<storage, read> kernel_buf: array<f32>;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
+fn load_sample(x: u32, offset: i32) -> vec3<f32> {
+    let coord = u32(clamp(offset, 0, i32(params.height) - 1));
+    let idx = (coord * params.width + x) * 3u;
+    return vec3<f32>(input[idx], input[idx + 1u], input[idx + 2u]);
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
@@ -21,18 +27,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    var sum = vec3<f32>(0.0, 0.0, 0.0);
-    let kernel_size = 2u * params.radius + 1u;
-    let h_i32 = i32(params.height);
-    for (var k = 0u; k < kernel_size; k++) {
-        let dy = i32(k) - i32(params.radius);
-        let sy_signed = i32(y) + dy;
-        let sy = u32(clamp(sy_signed, 0i, h_i32 - 1i));
-        let idx = (sy * params.width + x) * 3u;
-        let w = kernel_buf[k];
-        sum.x += w * input[idx];
-        sum.y += w * input[idx + 1u];
-        sum.z += w * input[idx + 2u];
+    var sum = kernel_buf[params.radius] * load_sample(x, i32(y));
+    for (var d = 1u; d <= params.radius; d++) {
+        let left = load_sample(x, i32(y) - i32(d));
+        let right = load_sample(x, i32(y) + i32(d));
+        sum += kernel_buf[params.radius + d] * (left + right);
     }
 
     let out_idx = (y * params.width + x) * 3u;

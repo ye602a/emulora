@@ -34,8 +34,30 @@ struct Params {
 @group(0) @binding(7) var<storage, read> cmf_z: array<f32>;             // [N_WL]
 @group(0) @binding(8) var<storage, read_write> output_rgb: array<f32>;  // [H*W*3]
 
+var<workgroup> spectral_rows: array<SpectralRow, SHARED_WAVELENGTHS>;
+
+fn load_spectral_row(wl: u32) -> SpectralRow {
+    // The observer table can be shorter than the dye spectrum. The CPU
+    // integral likewise stops at the last wavelength with a CMF.
+    if wl >= arrayLength(&illuminant) || wl >= arrayLength(&cmf_x) {
+        return SpectralRow(vec4<f32>(0.0), vec3<f32>(0.0));
+    }
+    let cd = wl * 3u;
+    let density = vec4<f32>(channel_density[cd], channel_density[cd + 1u],
+        channel_density[cd + 2u], base_density[wl]);
+    return spectral_row(density, illuminant[wl], vec3<f32>(cmf_x[wl], cmf_y[wl], cmf_z[wl]));
+}
+
 @compute @workgroup_size(1024)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {
+    let shared_count = min(params.n_wavelengths, SHARED_WAVELENGTHS);
+    if lid < shared_count {
+        spectral_rows[lid] = load_spectral_row(lid);
+    }
+    // Even lanes outside the image must reach the barrier.
+    workgroupBarrier();
+
     let pixel_idx = gid.x;
     let total_pixels = params.width * params.height;
     if pixel_idx >= total_pixels {
@@ -43,61 +65,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let base = pixel_idx * 3u;
-    var cmy = vec3<f32>(density_cmy[base], density_cmy[base + 1u], density_cmy[base + 2u]);
-    var silver = 0.0;
-    if params.col1.w > 0.0 {
-        let layer = negative_bleach_density(cmy, params.col1.w, params.col2.w, params.col0.w);
-        cmy = layer.xyz;
-        silver = layer.w;
-    } else if params.col0.w > 0.0 {
-        let d = max(cmy, vec3<f32>(0.0));
-        let layers = d / (d + vec3<f32>(0.65));
-        let weight = params.col0.w * (layers.r + layers.g + layers.b) / 3.0;
-        cmy = mix(cmy, vec3<f32>(max(cmy.r, max(cmy.g, cmy.b))), weight);
-        silver = 0.36 * weight;
-    }
+    let cmy = vec3<f32>(density_cmy[base], density_cmy[base + 1u], density_cmy[base + 2u]);
+    let layer = scan_density_layer(cmy, params.col0.w, params.col1.w, params.col2.w);
     let film_opacity = film_coverage(pixel_idx);
 
-    var xyz = vec3<f32>(0.0, 0.0, 0.0);
-
-    for (var wl = 0u; wl < params.n_wavelengths; wl++) {
-        let cd_base = wl * 3u;
-        // Same NaN handling as print_spectral — guard inputs before pow/multiply.
-        let cd_r = channel_density[cd_base];
-        let cd_g = channel_density[cd_base + 1u];
-        let cd_b = channel_density[cd_base + 2u];
-        let bd = base_density[wl];
-        if cd_r != cd_r || cd_g != cd_g || cd_b != cd_b || bd != bd {
-            continue;
-        }
-        let d = (cmy.r * cd_r + cmy.g * cd_g + cmy.b * cd_b + bd + silver) * film_opacity;
-        let light = pow(10.0, -d) * illuminant[wl];
-        xyz.x += light * cmf_x[wl];
-        xyz.y += light * cmf_y[wl];
-        xyz.z += light * cmf_z[wl];
+    var xyz = vec3<f32>(0.0);
+    for (var wl = 0u; wl < shared_count; wl++) {
+        xyz += spectral_sample(spectral_rows[wl], layer.xyz, layer.w, film_opacity);
+    }
+    for (var wl = SHARED_WAVELENGTHS; wl < params.n_wavelengths; wl++) {
+        xyz += spectral_sample(load_spectral_row(wl), layer.xyz, layer.w, film_opacity);
     }
 
-    xyz /= params.normalization;
-
-    // B&W/slide luminance remap on the pre-matrix XYZ (the combined
-    // CAT × xyz_to_rgb matrix is linear, so scaling here == scaling the
-    // pre-CAT XYZ as the CPU LUT path does).
-    if params.bw.z != 0.0 {
-        let y = xyz.y;
-        let scale = clamp(params.bw.x * y + params.bw.y, 0.0, 1.0) / (y + 1e-10);
-        xyz = xyz * scale;
-    }
-
-    // XYZ → RGB via matrix multiply
-    let rgb = mat3x3<f32>(params.col0.xyz, params.col1.xyz, params.col2.xyz) * xyz;
-
-    if params.bw.w != 0.0 {
-        output_rgb[base] = rgb.x;
-        output_rgb[base + 1u] = rgb.y;
-        output_rgb[base + 2u] = rgb.z;
-    } else {
-        output_rgb[base] = clamp(rgb.x, 0.0, 1.0);
-        output_rgb[base + 1u] = clamp(rgb.y, 0.0, 1.0);
-        output_rgb[base + 2u] = clamp(rgb.z, 0.0, 1.0);
-    }
+    let result = scan_rgb(xyz / params.normalization, params.col0.xyz, params.col1.xyz, params.col2.xyz, params.bw);
+    output_rgb[base] = result.x;
+    output_rgb[base + 1u] = result.y;
+    output_rgb[base + 2u] = result.z;
 }

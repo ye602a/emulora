@@ -35,24 +35,37 @@ pub(super) const MALLETT_BORDER: &str = bordered!(
 
 pub(super) const PRINT: &str = concat!(
     include_str!("../../emulora-shaders/wgsl/print_spectral.wgsl"),
+    include_str!("../../emulora-shaders/wgsl/spectral_pointwise.wgsl"),
     include_str!("../../emulora-shaders/wgsl/negative_bleach.wgsl"),
     include_str!("../../emulora-shaders/wgsl/full_film_coverage.wgsl"),
 );
 pub(super) const PRINT_BORDER: &str = bordered!(
     "../../emulora-shaders/wgsl/print_spectral.wgsl",
     "7",
-    include_str!("../../emulora-shaders/wgsl/negative_bleach.wgsl")
+    concat!(
+        include_str!("../../emulora-shaders/wgsl/spectral_pointwise.wgsl"),
+        include_str!("../../emulora-shaders/wgsl/negative_bleach.wgsl"),
+    )
 );
 
 pub(super) const SCAN: &str = concat!(
     include_str!("../../emulora-shaders/wgsl/scan_spectral.wgsl"),
+    include_str!("../../emulora-shaders/wgsl/spectral_pointwise.wgsl"),
     include_str!("../../emulora-shaders/wgsl/negative_bleach.wgsl"),
     include_str!("../../emulora-shaders/wgsl/full_film_coverage.wgsl"),
 );
 pub(super) const SCAN_BORDER: &str = bordered!(
     "../../emulora-shaders/wgsl/scan_spectral.wgsl",
     "9",
-    include_str!("../../emulora-shaders/wgsl/negative_bleach.wgsl")
+    concat!(
+        include_str!("../../emulora-shaders/wgsl/spectral_pointwise.wgsl"),
+        include_str!("../../emulora-shaders/wgsl/negative_bleach.wgsl"),
+    )
+);
+
+pub(super) const DENSITY_CURVE: &str = concat!(
+    include_str!("../../emulora-shaders/wgsl/density_curve_interp.wgsl"),
+    include_str!("../../emulora-shaders/wgsl/density_curve_pointwise.wgsl"),
 );
 
 // The last entry is sliced away when this shader uses the ordinary canvas.

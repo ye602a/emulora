@@ -272,6 +272,7 @@ fn reduction_reference(full: &ImageBuf, view: DisplayRegion) -> ImageBuf {
 fn full_float_rgb16_and_regions_preserve_multilayer_pixels_with_and_without_caches() {
     let Some(backend) = backend() else { return };
     let input = fixture(17, 11, false); // 561 RGB samples: packed output has an odd tail.
+    backend.configure_work_image_budget_bytes(input.pixel_count() as u64 * 24);
     let crop = DisplayRegion {
         crop: [3, 2, 9, 7],
         width: 9,
@@ -534,6 +535,7 @@ fn scoped_same_device_texture_survives_the_next_render_and_work_buffer_reuse() {
         width: 9,
         height: 7,
     };
+    backend.configure_work_image_budget_bytes(input.pixel_count() as u64 * 24);
     backend.configure_work_images(true);
     backend.configure_negative_cache(true);
     let expected = pipeline
@@ -649,6 +651,7 @@ fn consumer_error_or_pre_submission_cancellation_does_not_publish_density_and_re
     let pipeline = pipeline(true);
     let input = fixture(17, 11, false);
     let oracle = pipeline.process(input.clone(), &backend);
+    backend.configure_work_image_budget_bytes(input.pixel_count() as u64 * 24);
     backend.configure_work_images(true);
     backend.configure_negative_cache(true);
     let (device, _) = backend.compute_device();
@@ -740,6 +743,7 @@ fn cancellation_after_gpu_completion_discards_publication_and_recovers() {
     let pipeline = pipeline(true);
     let input = fixture(17, 11, false);
     let oracle = pipeline.process(input.clone(), &backend);
+    backend.configure_work_image_budget_bytes(input.pixel_count() as u64 * 24);
     backend.configure_work_images(true);
     backend.configure_negative_cache(true);
     let before = backend.negative_cache_stats();

@@ -29,8 +29,28 @@ struct Params {
 @group(0) @binding(5) var<storage, read> sensitivity: array<f32>;        // [N_WL*3]
 @group(0) @binding(6) var<storage, read_write> output: array<f32>;       // [H*W*3]
 
+var<workgroup> spectral_rows: array<SpectralRow, SHARED_WAVELENGTHS>;
+
+fn load_spectral_row(wl: u32) -> SpectralRow {
+    let cd = wl * 3u;
+    if wl >= arrayLength(&illuminant) || cd + 2u >= arrayLength(&sensitivity) {
+        return SpectralRow(vec4<f32>(0.0), vec3<f32>(0.0));
+    }
+    let density = vec4<f32>(channel_density[cd], channel_density[cd + 1u],
+        channel_density[cd + 2u], base_density[wl]);
+    return spectral_row(density, illuminant[wl], vec3<f32>(sensitivity[cd], sensitivity[cd + 1u], sensitivity[cd + 2u]));
+}
+
 @compute @workgroup_size(1024)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(local_invocation_index) lid: u32) {
+    let shared_count = min(params.n_wavelengths, SHARED_WAVELENGTHS);
+    if lid < shared_count {
+        spectral_rows[lid] = load_spectral_row(lid);
+    }
+    // Even lanes outside the image must reach the barrier.
+    workgroupBarrier();
+
     let pixel_idx = gid.x;
     let total_pixels = params.width * params.height;
     if pixel_idx >= total_pixels {
@@ -47,29 +67,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let film_opacity = film_coverage(pixel_idx);
 
-    var raw = vec3<f32>(0.0, 0.0, 0.0);
-
-    for (var wl = 0u; wl < params.n_wavelengths; wl++) {
-        let cd_base = wl * 3u;
-        // CPU side guarantees no NaN values are uploaded — see wgpu_backend.rs
-        // (`sanitize_f32` replaces NaN with 0 to match Python's `density_to_light` semantics).
-        // Metal's compiler runs in fast-math mode and optimizes away `x != x` NaN checks,
-        // so we cannot rely on in-shader NaN detection.
-        let cd_r = channel_density[cd_base];
-        let cd_g = channel_density[cd_base + 1u];
-        let cd_b = channel_density[cd_base + 2u];
-        let bd = base_density[wl];
-        let d = cmy.r * cd_r + cmy.g * cd_g + cmy.b * cd_b + bd + silver;
-        let light = pow(10.0, -d * film_opacity) * illuminant[wl];
-        raw.x += light * sensitivity[cd_base];
-        raw.y += light * sensitivity[cd_base + 1u];
-        raw.z += light * sensitivity[cd_base + 2u];
+    var raw = vec3<f32>(0.0);
+    for (var wl = 0u; wl < shared_count; wl++) {
+        raw += spectral_sample(spectral_rows[wl], cmy, silver, film_opacity);
+    }
+    for (var wl = SHARED_WAVELENGTHS; wl < params.n_wavelengths; wl++) {
+        raw += spectral_sample(load_spectral_row(wl), cmy, silver, film_opacity);
     }
 
-    raw = raw * params.normalization_factor + params.preflash;
-
-    // Python: log10(np.fmax(raw, 0.0) + 1e-10)
-    output[base] = log(max(raw.x, 0.0) + 1e-10) / log(10.0);
-    output[base + 1u] = log(max(raw.y, 0.0) + 1e-10) / log(10.0);
-    output[base + 2u] = log(max(raw.z, 0.0) + 1e-10) / log(10.0);
+    let result = print_log_raw(raw, params.normalization_factor, params.preflash);
+    output[base] = result.x;
+    output[base + 1u] = result.y;
+    output[base + 2u] = result.z;
 }
