@@ -759,3 +759,180 @@ fn resident_roi_consumes_only_intersecting_cores_without_intermediate_readbacks(
             .expect("spectral GPU route");
     }
 }
+
+#[test]
+#[ignore = "hardware Vulkan, resident input and post-render validation readback"]
+fn resident_rgb_matches_host_across_splits_crop_and_border() {
+    use emulora_gpu::{
+        DisplayRegion, ResidentRgbSource, SceneInput,
+        wgpu::{self, util::DeviceExt},
+    };
+    use emulora_math::precision::to_f32;
+
+    let mut gpu = WgpuBackend::new().expect("hardware Vulkan required");
+    configure(&mut gpu, true, 73);
+    let (device, _) = gpu.compute_device();
+    let info = device.adapter_info();
+    eprintln!("{} {:?} {:?}", info.name, info.backend, info.device_type);
+    assert_eq!(info.backend, wgpu::Backend::Vulkan);
+    assert!(matches!(
+        info.device_type,
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+    ));
+    let photo = fixture(217, 151);
+    let bytes: Vec<_> = photo
+        .data
+        .iter()
+        .flat_map(|&x| to_f32(x).to_ne_bytes())
+        .collect();
+    let mut film = pipeline(false, GateFormat::FullFrame36, RollAxis::Horizontal, false);
+    let border = film.params.border_135;
+    for chunk in [bytes.len(), 101 * 12] {
+        let buffers = bytes
+            .chunks(chunk)
+            .map(|contents| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("RGB32F test scene"),
+                    contents,
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                })
+            })
+            .collect();
+        let source = ResidentRgbSource::new([photo.width, photo.height], buffers).unwrap();
+        let scene = SceneInput::Resident(&source);
+        film.params.camera.auto_exposure = true;
+        assert_eq!(
+            film.try_with_scene_color_params(scene, |_, _| panic!("metered GPU input")),
+            Err(OutputRequestError::ResidentAutoExposure)
+        );
+        film.params.camera.auto_exposure = false;
+        for bordered in [false, true] {
+            film.params.border_135 = if bordered { border } else { None };
+            // Odd offsets and extents cut through the first and last tile.
+            let [x, y, width, height] = if bordered {
+                [7, 11, 259, 219]
+            } else {
+                [5, 9, 201, 131]
+            };
+            let region = DisplayRegion {
+                crop: [x, y, width, height],
+                width,
+                height,
+            };
+            for tiled in [false, true] {
+                let expected = film
+                    .try_with_resident_color_params(&photo, |p, space| {
+                        if tiled {
+                            gpu.render_tiled_f32_crop(
+                                p,
+                                space,
+                                Default::default(),
+                                Some(region.crop),
+                            )
+                            .unwrap()
+                            .0
+                        } else {
+                            gpu.run_film_chain_region_in_color_space(
+                                p,
+                                space,
+                                Default::default(),
+                                Some(region),
+                            )
+                            .unwrap()
+                        }
+                    })
+                    .unwrap()
+                    .unwrap();
+                let before = gpu.film_readback_bytes();
+                assert!(before > 0, "host readback must exercise the counter");
+                let result = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("test-owned output"),
+                    size: u64::from(width * height) * 12,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                film.try_with_scene_color_params(scene, |p, space| {
+                    if tiled {
+                        let stats = gpu
+                            .with_tiled_film_output(
+                                p,
+                                space,
+                                Default::default(),
+                                Some(region),
+                                |_, encoder, out, core| {
+                                    let [gx, gy] = core.canvas_origin;
+                                    let [lx, ly] = core.local_origin;
+                                    let [w, h] = core.size;
+                                    for row in 0..h {
+                                        let src = (ly + row) * out.width + lx;
+                                        let dst = (gy - y + row) * width + gx - x;
+                                        encoder.copy_buffer_to_buffer(
+                                            out.buffer,
+                                            u64::from(src) * 12,
+                                            &result,
+                                            u64::from(dst) * 12,
+                                            u64::from(w) * 12,
+                                        );
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .unwrap();
+                        assert!(stats.output_tiles > 1);
+                        assert_eq!(stats.peak_output_readback_bytes, 0);
+                        assert_eq!(stats.internal_cpu_readback_bytes, 0);
+                        assert_eq!(stats.internal_cpu_density_readback_bytes, 0);
+                    } else {
+                        gpu.with_film_output_in_color_space(
+                            p,
+                            space,
+                            Default::default(),
+                            Some(region),
+                            |_, encoder, out| {
+                                encoder.copy_buffer_to_buffer(
+                                    out.buffer,
+                                    0,
+                                    &result,
+                                    0,
+                                    result.size(),
+                                );
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    }
+                })
+                .unwrap()
+                .unwrap();
+                assert_eq!(gpu.film_readback_bytes(), before);
+                // Only the test maps its own copy, after the render has returned.
+                let (tx, rx) = std::sync::mpsc::channel();
+                result
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                rx.recv().unwrap().unwrap();
+                let mapped = result.slice(..).get_mapped_range().unwrap();
+                assert_eq!(mapped.len(), expected.data.len() * 4);
+                let worst = mapped
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(&expected.data)
+                    .map(|(pixel, &v)| {
+                        let delta = (f32::from_ne_bytes(*pixel) - to_f32(v)).abs();
+                        assert!(delta.is_finite());
+                        delta
+                    })
+                    .fold(0., f32::max);
+                eprintln!(
+                    "buffers={} border={bordered} tiled={tiled} max_abs={worst:e} film_readback_bytes=0",
+                    bytes.len().div_ceil(chunk)
+                );
+                assert!(worst <= 1e-6);
+                drop(mapped);
+                result.unmap();
+            }
+        }
+    }
+}

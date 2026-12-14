@@ -1,7 +1,7 @@
 //! Full-resolution tiled export on the host's existing GPU.
 use super::shared_halation::SharedHalationField;
 use super::*;
-use crate::{DiffusionGpuPlan, FilmChainParams};
+use crate::{DiffusionGpuPlan, FilmParams};
 use emulora_math::colorspace::RgbColorSpace;
 use std::cell::{Cell, RefCell};
 use tiled_pages::GpuPages;
@@ -117,10 +117,10 @@ impl Rect {
     }
 }
 
-pub(super) fn canvas(p: &FilmChainParams<'_>) -> [u32; 2] {
+pub(super) fn canvas(p: &FilmParams<'_, impl crate::FilmSource>) -> [u32; 2] {
     p.border_135
         .as_ref()
-        .map_or([p.image.width, p.image.height], |border| border.canvas)
+        .map_or(p.image.scene().dimensions(), |border| border.canvas)
 }
 
 pub(super) fn plane_limit(limits: &wgpu::Limits) -> u64 {
@@ -152,8 +152,9 @@ pub(super) fn should_tile(
 
 pub(super) fn upload_source(
     backend: &WgpuBackend,
+    encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::Buffer,
-    p: &FilmChainParams<'_>,
+    p: &FilmParams<'_, impl crate::FilmSource>,
     eval: Rect,
 ) -> Result<(), OutputError> {
     let content = p
@@ -162,33 +163,49 @@ pub(super) fn upload_source(
         .map_or([0, 0], |border| [border.content[0], border.content[1]]);
     let source = Rect {
         origin: content,
-        size: [p.image.width, p.image.height],
+        size: p.image.scene().dimensions(),
     };
-    if eval == source {
-        backend.queue.write_buffer(
-            target,
-            0,
-            bytemuck::cast_slice(&scalars_to_f32(&p.image.data)),
-        );
-        return Ok(());
-    }
-    let bytes = wgpu::BufferSize::new(eval.samples() as u64 * 4).unwrap();
-    let mut staging = backend
-        .queue
-        .write_buffer_with(target, 0, bytes)
-        .ok_or(OutputError::GpuFailure)?;
-    if source.intersection(eval) != Some(eval) {
-        staging.slice(..).fill(0);
-    }
-    if let Some(overlap) = source.intersection(eval) {
-        let from = overlap.relative_to(source);
-        let to = overlap.relative_to(eval);
-        let from = Rect::from_crop(from.crop);
-        let to = Rect::from_crop(to.crop);
-        for (dst, src) in to.rows(eval.size[0]).zip(from.rows(p.image.width)) {
-            staging
-                .slice(dst.start * 4..dst.end * 4)
-                .copy_from_slice(bytemuck::cast_slice(&scalars_to_f32(&p.image.data[src])));
+    let overlap = source.intersection(eval);
+    let rows = overlap.into_iter().flat_map(|rect| {
+        let from = Rect::from_crop(rect.relative_to(source).crop);
+        let to = Rect::from_crop(rect.relative_to(eval).crop);
+        to.rows(eval.size[0]).zip(from.rows(source.size[0]))
+    });
+    match p.image.scene() {
+        crate::SceneInput::Resident(input) => {
+            if overlap != Some(eval) {
+                encoder.clear_buffer(target, 0, None);
+            }
+            let ranges = rows.map(|(dst, src)| {
+                (
+                    dst.start as u64 * 4,
+                    src.start as u64 * 4,
+                    src.len() as u64 * 4,
+                )
+            });
+            input.copy_ranges(encoder, target, ranges);
+        }
+        crate::SceneInput::Host(image) if eval == source => {
+            backend.queue.write_buffer(
+                target,
+                0,
+                bytemuck::cast_slice(&scalars_to_f32(&image.data)),
+            );
+        }
+        crate::SceneInput::Host(image) => {
+            let bytes = wgpu::BufferSize::new(eval.samples() as u64 * 4).unwrap();
+            let mut staging = backend
+                .queue
+                .write_buffer_with(target, 0, bytes)
+                .ok_or(OutputError::GpuFailure)?;
+            if overlap != Some(eval) {
+                staging.slice(..).fill(0);
+            }
+            for (dst, src) in rows {
+                staging
+                    .slice(dst.start * 4..dst.end * 4)
+                    .copy_from_slice(bytemuck::cast_slice(&scalars_to_f32(&image.data[src])));
+            }
         }
     }
     Ok(())
@@ -334,7 +351,7 @@ pub(super) struct Dependencies {
 
 impl Dependencies {
     pub(super) fn new(
-        p: &FilmChainParams<'_>,
+        p: &FilmParams<'_, impl crate::FilmSource>,
         stage: TileStage,
         density_input: bool,
         shared_halation: bool,
@@ -496,7 +513,7 @@ impl WgpuBackend {
 
     pub(super) fn tile_side_for_stage(
         &self,
-        p: &FilmChainParams<'_>,
+        p: &FilmParams<'_, impl crate::FilmSource>,
         stage: TileStage,
         density: bool,
         grid_pixels: u64,
@@ -574,7 +591,7 @@ impl WgpuBackend {
 
     fn build_diffusion_field<'a>(
         &self,
-        p: &FilmChainParams<'_>,
+        p: &FilmParams<'_, impl crate::FilmSource>,
         plan: &'a DiffusionGpuPlan,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
@@ -650,7 +667,7 @@ impl WgpuBackend {
 
     pub(super) fn prepare_tiled_front<'a>(
         &self,
-        p: &'a FilmChainParams<'_>,
+        p: &'a FilmParams<'_, impl crate::FilmSource>,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
         workspace: &TileWorkspace,
@@ -745,14 +762,14 @@ impl WgpuBackend {
 
     pub(super) fn visit_output_tiles(
         &self,
-        p: &FilmChainParams<'_>,
+        p: &FilmParams<'_, impl crate::FilmSource>,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
         mut consume: impl FnMut(&Tile<'_>, FilmRenderOptions<'_>, Rect) -> Result<(), OutputError>,
     ) -> Result<TiledExecution, OutputError> {
         options.check_cancelled()?;
-        crate::output::validate_rgb_image(p.image)?;
+        p.image.scene().validate()?;
         let size = canvas(p);
         let output = if let Some(region) = region {
             region.validate(size[0], size[1])?;

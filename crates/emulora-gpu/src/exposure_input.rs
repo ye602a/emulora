@@ -1,18 +1,18 @@
 use wgpu::util::DeviceExt;
 
 use super::{CachedPipelineRef, DispatchJob, WgpuBackend, scalars_to_f32};
-use crate::{FilmChainParams, PreparedExposureLayer};
+use crate::{FilmParams, PreparedExposureLayer};
 use emulora_math::image::ImageBuf;
 
 #[derive(Clone, Copy)]
-pub(super) enum FilmInput<'p, 'a> {
-    Single(&'p FilmChainParams<'a>),
+pub(super) enum FilmInput<'p, 'a, I = ImageBuf> {
+    Single(&'p FilmParams<'a, I>),
     SharedHalation(
-        &'p FilmChainParams<'a>,
+        &'p FilmParams<'a, I>,
         &'p super::shared_halation::SharedHalationField,
     ),
-    Tiled(&'p FilmChainParams<'a>, &'p super::Tile<'p>),
-    Multiple(&'p FilmChainParams<'a>, &'p [PreparedExposureLayer<'a>]),
+    Tiled(&'p FilmParams<'a, I>, &'p super::Tile<'p>),
+    Multiple(&'p FilmParams<'a, I>, &'p [PreparedExposureLayer<'a>]),
 }
 
 /// Shared uniform layout of the Hanatos and Mallett front shaders.

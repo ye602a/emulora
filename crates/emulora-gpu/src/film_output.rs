@@ -25,6 +25,13 @@ pub struct Rgb16Execution {
 }
 
 impl WgpuBackend {
+    /// Cumulative bytes requested for CPU mapping by this backend's film
+    /// chain. Excludes transfers encoded independently by an output consumer.
+    pub fn film_readback_bytes(&self) -> u64 {
+        self.film_readback_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Cap the allocations used by the tiled wide-grain density pages and
     /// carry workspace. Going over budget returns the existing device-limit
     /// error and never selects a narrower filter.
@@ -193,7 +200,7 @@ impl WgpuBackend {
                                 bytes,
                             );
                         }
-                        Ok(Self::map_output_on_submit(encoder, buffer))
+                        Ok(self.map_output_on_submit(encoder, buffer))
                     },
                     |readback| {
                         self.read_completed_output(&readback, |bytes| {
@@ -465,7 +472,7 @@ impl WgpuBackend {
     /// consumer already has that space and receives the applied encoding flag.
     pub fn with_film_output_in_color_space<R>(
         &self,
-        p: &crate::FilmChainParams<'_>,
+        p: &crate::FilmParams<'_, impl crate::FilmSource>,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
@@ -485,7 +492,7 @@ impl WgpuBackend {
     /// Record all uses of the borrowed buffer inside the callback.
     pub fn with_tiled_film_output(
         &self,
-        p: &crate::FilmChainParams<'_>,
+        p: &crate::FilmParams<'_, impl crate::FilmSource>,
         space: RgbColorSpace,
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
@@ -646,13 +653,16 @@ impl WgpuBackend {
             encoder.copy_buffer_to_buffer(source, 0, &target, 0, source.size());
             target
         };
-        Self::map_output_on_submit(encoder, buffer)
+        self.map_output_on_submit(encoder, buffer)
     }
 
     fn map_output_on_submit(
+        &self,
         encoder: &mut wgpu::CommandEncoder,
         buffer: wgpu::Buffer,
     ) -> OutputReadback {
+        self.film_readback_bytes
+            .fetch_add(buffer.size(), std::sync::atomic::Ordering::Relaxed);
         let (tx, mapping) = std::sync::mpsc::channel();
         // Starting the map while encoding would make the buffer unavailable
         // to this command. wgpu defers it until immediately after submission,

@@ -1,8 +1,12 @@
 pub mod cpu_backend;
 pub mod output;
 #[cfg(feature = "wgpu-backend")]
+mod resident_input;
+#[cfg(feature = "wgpu-backend")]
 pub use output::FilmOutput;
 pub use output::{DisplayRegion, OutputError, OutputRequestError, Rgb16Image};
+#[cfg(feature = "wgpu-backend")]
+pub use resident_input::{FilmSource, ResidentRgbSource, SceneInput};
 mod render;
 pub use render::{
     ExposureLayer, FilmRenderOptions, FilmSubmissionPolicy, PreparedExposureLayer, SourceIdentity,
@@ -260,11 +264,15 @@ impl NegativeBleach {
 /// All inputs to the GPU-resident film chain. Bundled into a struct so the
 /// trait method stays object-safe and adding more optional stages (halation,
 /// DIR couplers, …) doesn't churn every callsite.
-pub struct FilmChainParams<'a> {
+pub type FilmChainParams<'a> = FilmParams<'a, ImageBuf>;
+
+/// Film parameters with explicit source storage. The original FilmChainParams
+/// alias keeps host struct literals and compute backends unchanged.
+pub struct FilmParams<'a, I> {
     pub negative_bleach: Option<NegativeBleach>,
     pub print_bleach_bypass: f32,
     pub negative_hue: Option<&'a NegativeHue>,
-    pub image: &'a ImageBuf,
+    pub image: &'a I,
     /// Resolved 135 layout. The image retains its compact content dimensions.
     pub border_135: Option<FilmBorderGpuParams>,
     /// RGB → film-raw front pass (the configured upsampler).

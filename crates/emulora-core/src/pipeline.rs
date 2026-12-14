@@ -1224,6 +1224,25 @@ impl Pipeline {
         Ok(self.try_with_prepared_params(image, |params| consume(params, space))?)
     }
 
+    /// Prepare a single host or device-resident scene for the color-aware
+    /// same-device output consumers. Device pixels are never downloaded for
+    /// host metering. Supply manual exposure (including any externally metered EV).
+    pub fn try_with_scene_color_params<R>(
+        &self,
+        scene: emulora_gpu::SceneInput<'_>,
+        consume: impl FnOnce(
+            &emulora_gpu::FilmParams<'_, emulora_gpu::SceneInput<'_>>,
+            emulora_math::colorspace::RgbColorSpace,
+        ) -> R,
+    ) -> Result<Option<R>, emulora_gpu::OutputRequestError> {
+        if self.params.camera.auto_exposure && matches!(scene, emulora_gpu::SceneInput::Resident(_))
+        {
+            return Err(emulora_gpu::OutputRequestError::ResidentAutoExposure);
+        }
+        let (space, _) = self.resident_color_route()?;
+        Ok(self.try_with_prepared_params(&scene, |params| consume(params, space))?)
+    }
+
     pub(crate) fn resident_color_route(
         &self,
     ) -> Result<(emulora_math::colorspace::RgbColorSpace, bool), emulora_gpu::OutputRequestError>
@@ -1240,13 +1259,13 @@ impl Pipeline {
         self.params.film_render.halation.boost_ev != 0.0
     }
 
-    fn try_with_prepared_params<R>(
+    fn try_with_prepared_params<R, I: emulora_gpu::FilmSource>(
         &self,
-        image: &ImageBuf,
-        consume: impl FnOnce(&emulora_gpu::FilmChainParams<'_>) -> R,
+        image: &I,
+        consume: impl FnOnce(&emulora_gpu::FilmParams<'_, I>) -> R,
     ) -> Result<Option<R>, emulora_gpu::OutputError> {
-        emulora_gpu::output::validate_rgb_image(image)?;
-        let border = self.prepare_border_135([image.width, image.height])?;
+        image.scene().validate()?;
+        let border = self.prepare_border_135(image.scene().dimensions())?;
         if self.tc_lut.is_none() && self.mallett_core.is_none() {
             return if border.is_some() {
                 Err(emulora_gpu::OutputError::UnsupportedFilmBorder)
@@ -1357,9 +1376,9 @@ impl Pipeline {
         }))
     }
 
-    fn prepare_gpu_front(
+    fn prepare_gpu_front<I: emulora_gpu::FilmSource>(
         &self,
-        image: &ImageBuf,
+        image: &I,
         filming_exposure_correction: f64,
     ) -> Option<emulora_gpu::FrontPass<'_>> {
         if self.tc_lut.is_none() && self.mallett_core.is_none() {
@@ -1374,6 +1393,9 @@ impl Pipeline {
         // the result is a single float that's cheap to roll into the matrix.
         let mut exposure_scale_f64 = 1.0f64;
         if self.params.camera.auto_exposure {
+            let emulora_gpu::SceneInput::Host(image) = image.scene() else {
+                return None;
+            };
             // Borrow back the f32 matrix shape that the CPU metering
             // function expects.
             let rgb_to_xyz_f32 =
@@ -1426,12 +1448,12 @@ impl Pipeline {
         })
     }
 
-    fn with_gpu_params<R>(
+    fn with_gpu_params<R, I: emulora_gpu::FilmSource>(
         &self,
-        image: &ImageBuf,
+        image: &I,
         border_135: Option<emulora_gpu::FilmBorderGpuParams>,
         color_ref: &crate::color_reference::ColorReference,
-        consume: impl FnOnce(&emulora_gpu::FilmChainParams<'_>) -> R,
+        consume: impl FnOnce(&emulora_gpu::FilmParams<'_, I>) -> R,
     ) -> Option<R> {
         let front = self.prepare_gpu_front(image, color_ref.filming_exposure_correction)?;
 
@@ -1550,15 +1572,12 @@ impl Pipeline {
             }
         }
 
+        let [width, height] = image.scene().dimensions();
         let pix_um = border_135
             .as_ref()
             .and_then(|border| (border.gate_pitch_um > 0.).then_some(border.gate_pitch_um))
             .unwrap_or_else(|| {
-                stages::filming::pixel_size_um(
-                    self.params.camera.film_format_mm,
-                    image.width,
-                    image.height,
-                )
+                stages::filming::pixel_size_um(self.params.camera.film_format_mm, width, height)
             });
 
         // print_exposure_factor × print_exposure, with the B&W printing
@@ -1830,7 +1849,7 @@ impl Pipeline {
         // Camera diffusion filter plan (downsampled sum-of-Gaussians) for the
         // resident chain. `None` when the filter is a no-op.
         let [raster_width, raster_height] =
-            border_135.map_or([image.width, image.height], |border| border.canvas);
+            border_135.map_or([width, height], |border| border.canvas);
         let diffusion = if self.params.camera.diffusion_filter.active {
             emulora_model::diffusion::diffusion_gpu_plan(
                 &self.params.camera.diffusion_filter.to_model(),
@@ -1854,7 +1873,7 @@ impl Pipeline {
                 None
             };
 
-        let params = emulora_gpu::FilmChainParams {
+        let params = emulora_gpu::FilmParams {
             negative_bleach: self.film.negative_bleach(&self.params.film_render),
             print_bleach_bypass: if !self.params.io.scan_film && self.print.is_color() {
                 self.params.print_render.bleach_bypass

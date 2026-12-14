@@ -7,8 +7,8 @@
 
 use crate::wgpu_backend::GrainReference;
 use crate::{
-    DiffusionGpuPlan, DirCouplersGpuParams, FilmChainParams, FrontPass, GrainGpuParams,
-    HalationGpuParams, HighlightBoostGpuParams, LayeredGrainGpuParams, SourceIdentity,
+    DiffusionGpuPlan, DirCouplersGpuParams, FrontPass, GrainGpuParams, HalationGpuParams,
+    HighlightBoostGpuParams, LayeredGrainGpuParams, SourceIdentity,
 };
 
 /// Cumulative counters for this backend's negative-density cache.
@@ -36,7 +36,7 @@ pub(crate) struct NegativeKey(Vec<u64>);
 
 impl NegativeKey {
     pub(crate) fn new(
-        p: &FilmChainParams<'_>,
+        p: &crate::FilmParams<'_, impl crate::FilmSource>,
         source: SourceIdentity,
         reference: Option<&GrainReference>,
     ) -> Self {
@@ -60,7 +60,7 @@ impl NegativeKey {
     /// allocates nothing and does not copy the TC LUT into a temporary key.
     pub(crate) fn matches(
         &self,
-        p: &FilmChainParams<'_>,
+        p: &crate::FilmParams<'_, impl crate::FilmSource>,
         source: SourceIdentity,
         reference: Option<&GrainReference>,
     ) -> bool {
@@ -80,13 +80,13 @@ impl NegativeKey {
 
     fn write(
         k: &mut KeyWriter<'_>,
-        p: &FilmChainParams<'_>,
+        p: &crate::FilmParams<'_, impl crate::FilmSource>,
         source: SourceIdentity,
         reference: Option<&GrainReference>,
     ) {
         // Do not use `..`: adding a chain parameter must force an explicit
         // decision here about which side of the cache boundary consumes it.
-        let FilmChainParams {
+        let crate::FilmParams {
             negative_bleach,
             print_bleach_bypass: _,
             negative_hue: _,
@@ -133,9 +133,15 @@ impl NegativeKey {
         k.u64(1); // Internal schema; entries never survive a backend/process.
         k.u64(source.0 as u64);
         k.u64((source.0 >> 64) as u64);
-        k.u32(image.width);
-        k.u32(image.height);
-        k.usize(image.data.len());
+        let scene = image.scene();
+        let [width, height] = scene.dimensions();
+        k.u32(width);
+        k.u32(height);
+        // Never reuse a host negative for same-key device-side processing.
+        k.usize(match scene {
+            crate::SceneInput::Host(host) => host.data.len(),
+            crate::SceneInput::Resident(_) => 0,
+        });
         k.usize(std::mem::size_of::<emulora_math::precision::Scalar>());
         k.optional(border_135.as_ref(), |key, layout| {
             for &word in bytemuck::cast_slice::<_, u32>(std::slice::from_ref(layout)) {
@@ -517,7 +523,7 @@ impl<T: Clone> NegativeCache<T> {
     /// compare; misses own a key for publication after completed density work.
     pub(crate) fn begin_prepared(
         &mut self,
-        params: &FilmChainParams<'_>,
+        params: &crate::FilmParams<'_, impl crate::FilmSource>,
         source: Option<SourceIdentity>,
         reference: Option<&GrainReference>,
         required_bytes: u64,
@@ -620,6 +626,7 @@ impl<T: Clone> NegativeCache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FilmChainParams;
     use crate::{GamutGpuParams, GlareGpuParams, UnsharpGpuParams};
     use emulora_math::{image::ImageBuf, spectral::TcLut};
 

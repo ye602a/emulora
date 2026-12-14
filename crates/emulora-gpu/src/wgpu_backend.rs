@@ -276,6 +276,7 @@ pub struct WgpuBackend {
     work_images: std::sync::Mutex<WorkImageCache>,
     negative_cache: std::sync::Mutex<NegativeCache<wgpu::Buffer>>,
     post_negative_lut: std::sync::Mutex<Option<post_negative_lut::CachedPostNegativeLut>>,
+    film_readback_bytes: std::sync::atomic::AtomicU64,
     lut_applies: std::sync::atomic::AtomicU64,
     lut_bakes: std::sync::atomic::AtomicU64,
     static_buffers: std::sync::Mutex<static_buffers::StaticBufferCache>,
@@ -464,6 +465,7 @@ impl WgpuBackend {
             work_images: std::sync::Mutex::new(WorkImageCache::default()),
             negative_cache: std::sync::Mutex::new(NegativeCache::default()),
             post_negative_lut: Default::default(),
+            film_readback_bytes: Default::default(),
             lut_applies: Default::default(),
             lut_bakes: Default::default(),
             static_buffers: Default::default(),
@@ -1309,7 +1311,7 @@ impl WgpuBackend {
     /// same-device consumers. Publication/recycling follows consumer completion.
     fn with_film_output_impl<Encoded, R>(
         &self,
-        input: FilmInput<'_, '_>,
+        input: FilmInput<'_, '_, impl crate::FilmSource>,
         space: emulora_math::colorspace::RgbColorSpace,
         options: FilmRenderOptions<'_>,
         region: Option<DisplayRegion>,
@@ -1367,7 +1369,7 @@ impl WgpuBackend {
         let t_start = std::time::Instant::now();
         // Pull all references into locals so the existing body below
         // doesn't need a rewrite — only the param sources change.
-        let image = p.image;
+        let scene = p.image.scene();
         let film_log_exposure = p.film_log_exposure;
         let film_density_curves_normalized = p.film_density_curves_normalized;
         let film_gamma = p.film_gamma;
@@ -1389,7 +1391,7 @@ impl WgpuBackend {
         let channels = if tile.is_some() {
             output_channel_count(width, height)?
         } else {
-            let input_channels = crate::output::validate_rgb_image(image)?;
+            let input_channels = scene.validate()?;
             if p.border_135.is_some() {
                 output_channel_count(width, height)?
             } else {
@@ -1474,14 +1476,18 @@ impl WgpuBackend {
         // (~0.5 GB/s) blit on this unified-memory GPU. With
         // MAPPABLE_PRIMARY_BUFFERS we create buf_a already mapped (MAP_WRITE)
         // and memcpy the input straight into its (shared) memory — no staging.
-        let input_f32 =
-            (negative_hit.is_none() && !combined && !dark && tile.is_none()).then(|| {
-                scalars_to_f32(
+        let input_f32 = match scene {
+            crate::SceneInput::Host(image)
+                if negative_hit.is_none() && !combined && !dark && tile.is_none() =>
+            {
+                Some(scalars_to_f32(
                     &single_layer
                         .map_or(image, |layer| layer.exposure.image)
                         .data,
-                )
-            });
+                ))
+            }
+            _ => None,
+        };
         let buf_a = if let Some(pair) = work_pair.as_ref() {
             let buf = pair.a.clone();
             // A reused buffer must be fully overwritten for each new image.
@@ -1517,10 +1523,6 @@ impl WgpuBackend {
             }
             buf
         };
-
-        if let Some(tile) = tile.filter(|_| density_input.is_none()) {
-            tiled::upload_source(self, &buf_a, p, tile.eval)?;
-        }
 
         // buf_b holds the final RGB. With MAPPABLE_PRIMARY_BUFFERS we add
         // MAP_READ so it can be mapped directly for a zero-copy readback,
@@ -2140,6 +2142,18 @@ impl WgpuBackend {
             // pair. Downstream printing is free to overwrite this private copy.
             encoder.copy_buffer_to_buffer(snapshot, 0, &buf_a, 0, img_bytes as u64);
         } else {
+            // Whole-frame border shaders address compact input; tile shaders
+            // instead index the padded evaluation plane in canvas coordinates.
+            if let Some(tile) = tile {
+                tiled::upload_source(self, &mut encoder, &buf_a, p, tile.eval)?;
+            } else if let crate::SceneInput::Resident(source) = scene {
+                let [w, h] = source.dimensions();
+                source.copy_ranges(
+                    &mut encoder,
+                    &buf_a,
+                    [(0, 0, u64::from(w) * u64::from(h) * 12)],
+                );
+            }
             let (front, _tc_lut, bg_log10, bg_density_film) =
                 filming_state.as_ref().expect("uncached filming state");
             if stage == TileStage::Peak {

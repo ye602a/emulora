@@ -1,7 +1,7 @@
 //! Experimental full-frame far-bounce grid. Near scatter retains its exact
 //! full-resolution apron. Tile schedules share one GPU grid and one phase.
 use super::*;
-use crate::{DiffusionGpuPlan, FilmChainParams, HalationGpuParams};
+use crate::{DiffusionGpuPlan, FilmParams, HalationGpuParams};
 use tiled::{Dependencies, DiffusionField, Rect, TileStage, TileWorkspace};
 use tiled_pages::copy_rgb;
 use wgpu::util::DeviceExt;
@@ -20,7 +20,10 @@ impl WgpuBackend {
 
     /// A stride is returned only when the measured model is eligible for the
     /// request's radius, grid size and estimated tap-count cost.
-    pub fn shared_halation_stride(&self, p: &FilmChainParams<'_>) -> Option<u32> {
+    pub fn shared_halation_stride(
+        &self,
+        p: &FilmParams<'_, impl crate::FilmSource>,
+    ) -> Option<u32> {
         let h = p.halation.filter(|_| self.shared_halation)?;
         let canvas = tiled::canvas(p);
         let sigma = h.halation_first_sigma_px;
@@ -68,7 +71,7 @@ impl WgpuBackend {
 
     pub(super) fn build_shared_halation(
         &self,
-        p: &FilmChainParams<'_>,
+        p: &FilmParams<'_, impl crate::FilmSource>,
         space: emulora_math::colorspace::RgbColorSpace,
         options: FilmRenderOptions<'_>,
         peak: Option<&wgpu::Buffer>,

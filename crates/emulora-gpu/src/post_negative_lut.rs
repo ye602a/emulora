@@ -1,4 +1,4 @@
-use crate::FilmChainParams;
+use crate::FilmParams;
 use emulora_math::spectral::{CMF_X, CMF_Y, CMF_Z};
 use wgpu::util::DeviceExt;
 
@@ -79,7 +79,7 @@ struct ApplyParams {
     _pad: u32,
 }
 
-pub(super) fn domain(p: &FilmChainParams<'_>) -> ([f32; 4], [f32; 4]) {
+pub(super) fn domain(p: &FilmParams<'_, impl crate::FilmSource>) -> ([f32; 4], [f32; 4]) {
     let (mut lo, mut hi) = ([0.0; 4], [0.0; 4]);
     for c in 0..3 {
         let (min, max) = p
@@ -143,7 +143,7 @@ impl CachedPostNegativeLut {
         &self,
         gpu: &WgpuBackend,
         encoder: &mut wgpu::CommandEncoder,
-        p: &FilmChainParams<'_>,
+        p: &FilmParams<'_, impl crate::FilmSource>,
         params: BakeParams,
         domain_hi: [f32; 4],
         input: &wgpu::Buffer,
@@ -327,7 +327,7 @@ impl CachedPostNegativeLut {
 impl BakedInputs {
     fn new(
         gpu: &WgpuBackend,
-        p: &FilmChainParams<'_>,
+        p: &FilmParams<'_, impl crate::FilmSource>,
         params: &BakeParams,
         key: Vec<Box<[u8]>>,
     ) -> Self {

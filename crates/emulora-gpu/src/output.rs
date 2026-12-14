@@ -63,6 +63,8 @@ pub enum OutputError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum OutputRequestError {
+    #[error("GPU-resident RGB requires manual exposure; meter the scene before rendering")]
+    ResidentAutoExposure,
     #[error("multiple exposure requires at least one image layer")]
     EmptyExposureLayers,
     #[error("exposure layer {layer} has dimensions {actual:?}, expected {expected:?}")]
